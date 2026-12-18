@@ -1,0 +1,374 @@
+from __future__ import annotations
+
+import asyncio
+import errno
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from home_archive.archiver import (
+    Archiver,
+    CookieAuthError,
+    StorageUnavailableError,
+    atomic_move_file,
+    ensure_storage_ready,
+    extract_youtube_video_id,
+    format_cookie_status,
+    is_auth_error,
+    normalize,
+)
+from home_archive.config import Config
+from home_archive.database import ArchiveDB
+
+
+def _completed(args: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class HelperTests(unittest.TestCase):
+    def test_normalize(self) -> None:
+        self.assertEqual(normalize("Ｈｅｌｌｏ, 홍길동!"), "hello홍길동")
+
+    def test_extract_youtube_video_id_valid_and_invalid(self) -> None:
+        vid = "dQw4w9WgXcQ"
+        valid_urls = [
+            f"https://www.youtube.com/watch?v={vid}",
+            f"https://youtube.com/watch?v={vid}&t=10",
+            f"https://m.youtube.com/shorts/{vid}",
+            f"https://www.youtube.com/live/{vid}",
+            f"https://youtu.be/{vid}?si=abc",
+            f"https://music.youtube.com/watch?v={vid}",
+        ]
+        for url in valid_urls:
+            self.assertEqual(extract_youtube_video_id(url), vid, url)
+
+        invalid_urls = [
+            f"https://evil.example/youtube.com/watch?v={vid}",
+            f"https://youtube.com.evil.example/watch?v={vid}",
+            f"javascript:youtube.com/watch?v={vid}",
+            "https://www.youtube.com/watch?v=short",
+            "https://www.youtube.com/@channel",
+        ]
+        for url in invalid_urls:
+            with self.assertRaises(ValueError, msg=url):
+                extract_youtube_video_id(url)
+
+    def test_is_auth_error(self) -> None:
+        self.assertTrue(is_auth_error("ERROR: Sign in to confirm your age"))
+        self.assertTrue(is_auth_error("Join this channel to get access to members-only content"))
+        self.assertTrue(is_auth_error("HTTP Error 403: Forbidden"))
+        self.assertFalse(is_auth_error("ERROR: Unable to download webpage: timed out"))
+
+    def test_format_cookie_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(format_cookie_status(None), "설정되지 않음")
+            missing = Path(tmp) / "missing.txt"
+            self.assertEqual(format_cookie_status(missing), "파일 없음")
+            cookie = Path(tmp) / "cookies.txt"
+            cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            text = format_cookie_status(cookie)
+            self.assertIn("설정됨", text)
+            self.assertIn("UTC", text)
+
+    def test_ensure_storage_ready_sentinel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "work"
+            with self.assertRaises(StorageUnavailableError):
+                ensure_storage_ready(target, sentinel_name=".mount_ok")
+            (Path(tmp) / ".mount_ok").write_text("ok", encoding="utf-8")
+            ensure_storage_ready(target, sentinel_name=".mount_ok")
+            self.assertTrue(target.is_dir())
+
+    def test_atomic_move_file_same_device_and_exdev_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "src"
+            dst_dir = Path(tmp) / "dst"
+            src_dir.mkdir()
+            source = src_dir / "abc.mkv"
+            source.write_bytes(b"video-bytes-12345")
+
+            # Same-device move
+            moved = atomic_move_file(source, dst_dir)
+            self.assertEqual(moved.read_bytes(), b"video-bytes-12345")
+            self.assertFalse(source.exists())
+
+            # Forced EXDEV cross-device fallback
+            source2 = src_dir / "def.mkv"
+            source2.write_bytes(b"cross-device-payload")
+            with patch.object(Path, "replace", autospec=True) as mock_replace:
+                def side_effect(path_obj: Path, target_obj: Path) -> Path:
+                    if path_obj == source2:
+                        raise OSError(errno.EXDEV, "Invalid cross-device link")
+                    return os.replace(path_obj, target_obj) or target_obj
+
+                mock_replace.side_effect = side_effect
+                moved2 = atomic_move_file(source2, dst_dir)
+            self.assertEqual(moved2.read_bytes(), b"cross-device-payload")
+            self.assertFalse(source2.exists())
+            self.assertEqual(list(dst_dir.glob("*.moving.tmp")), [])
+
+    def test_atomic_move_cleans_tmp_on_copy_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "src"
+            dst_dir = Path(tmp) / "dst"
+            src_dir.mkdir()
+            source = src_dir / "fail.mkv"
+            source.write_bytes(b"payload")
+
+            real_stat = Path.stat
+
+            def fake_stat(self_path: Path, *args, **kwargs):
+                st = real_stat(self_path, *args, **kwargs)
+                if self_path == source:
+                    return SimpleNamespace(st_dev=1, st_size=st.st_size, st_mode=st.st_mode, st_mtime=st.st_mtime)
+                if self_path == dst_dir:
+                    return SimpleNamespace(st_dev=2, st_size=st.st_size, st_mode=st.st_mode, st_mtime=st.st_mtime)
+                return st
+
+            with (
+                patch.object(Path, "stat", fake_stat),
+                patch("home_archive.archiver.shutil.copyfileobj", side_effect=OSError("disk full")),
+            ):
+                with self.assertRaises(OSError):
+                    atomic_move_file(source, dst_dir)
+
+            self.assertTrue(source.exists())
+            self.assertEqual(list(dst_dir.glob("*.moving.tmp")), [])
+
+
+class ArchiverTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        root = Path(self.tmpdir.name)
+        self.work_dir = root / "work"
+        self.archive_dir = root / "archive"
+        self.work_dir.mkdir()
+        self.archive_dir.mkdir()
+        self.db = ArchiveDB(root / "archive.sqlite3")
+        self.cookies = root / "cookies.txt"
+        self.cookies.write_text("# cookies\n", encoding="utf-8")
+        self.config = Config(
+            token="tok",
+            allowed_user_ids=frozenset({1}),
+            channels=("https://www.youtube.com/@owner", "https://www.youtube.com/@other"),
+            owner_channels=frozenset({"https://www.youtube.com/@owner"}),
+            keywords=("홍길동",),
+            work_dir=self.work_dir,
+            archive_dir=self.archive_dir,
+            database_path=root / "archive.sqlite3",
+            cookies_file=self.cookies,
+            poll_interval_minutes=30,
+            update_interval_hours=168,
+            min_free_gb=1,
+            work_min_free_gb=1,
+            archive_min_free_gb=1,
+            scan_playlist_limit=15,
+            max_retry_count=2,
+            retry_base_minutes=10,
+            orphan_max_age_hours=24,
+        )
+        self.alerts: list[str] = []
+
+        async def record_alert(msg: str) -> None:
+            self.alerts.append(msg)
+
+        self.archiver = Archiver(self.config, self.db, on_alert=record_alert)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_scan_channel_respects_limit_and_defers_metadata_errors(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            calls.append(cmd)
+            if "--flat-playlist" in cmd:
+                if "@owner" in cmd[-1]:
+                    return _completed(cmd, stdout=json.dumps({"entries": [{"id": "own00000001", "title": "Owner Vid"}]}))
+                return _completed(cmd, stdout=json.dumps({
+                    "entries": [
+                        {"id": "oth00000001", "title": "Transient Err"},
+                        {"id": "oth00000002", "title": "Match"},
+                        {"id": "oth00000003", "title": "No Match"},
+                    ]
+                }))
+            url = cmd[-1]
+            if url.endswith("oth00000001"):
+                return _completed(cmd, returncode=1, stderr="HTTP Error 429")
+            if url.endswith("oth00000002"):
+                return _completed(cmd, stdout=json.dumps({"title": "Clip", "description": "출연: 홍길동", "tags": []}))
+            return _completed(cmd, stdout=json.dumps({"title": "Other", "description": "nothing", "tags": []}))
+
+        with patch.object(self.archiver, "_exec", side_effect=fake_exec):
+            added = asyncio.run(self.archiver.scan())
+
+        self.assertEqual(added, 2)
+        self.assertTrue(any("--playlist-end" in c and "15" in c for c in calls))
+        self.assertEqual(self.db.get_video("own00000001")["status"], "queued")
+        self.assertIsNone(self.db.get_video("oth00000001"))  # deferred, NOT skipped
+        self.assertEqual(self.db.get_video("oth00000002")["status"], "queued")
+        self.assertEqual(self.db.get_video("oth00000003")["status"], "skipped")
+
+    def test_download_does_not_use_cookies_for_non_auth_error(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            calls.append(cmd)
+            return _completed(cmd, returncode=1, stderr="ERROR: network timed out")
+
+        with patch.object(self.archiver, "_exec", side_effect=fake_exec):
+            with self.assertRaises(Exception):
+                self.archiver._download("vid00000010")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("--cookies", calls[0])
+
+    def test_download_retries_with_cookies_and_alerts_on_auth_failure(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            calls.append(cmd)
+            return _completed(cmd, returncode=1, stderr="ERROR: Sign in to confirm your age")
+
+        self.db.mark_queued("vid00000011", "Age Restricted", "ch")
+        with (
+            patch.object(self.archiver, "_exec", side_effect=fake_exec),
+            patch("home_archive.archiver.shutil.disk_usage", return_value=SimpleNamespace(free=100 * 1024**3, total=500 * 1024**3)),
+        ):
+            done = asyncio.run(self.archiver.process_queue(limit=1))
+
+        self.assertEqual(done, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--cookies", calls[0])
+        self.assertIn("--cookies", calls[1])
+        self.assertTrue(any("쿠키 인증 오류" in msg for msg in self.alerts))
+
+    def test_download_moves_completed_file_and_ignores_temp_in_archive(self) -> None:
+        vid = "vid00000012"
+        existing_dir = self.archive_dir / vid[:2]
+        existing_dir.mkdir(parents=True)
+        (existing_dir / f"{vid}.mkv.part").write_bytes(b"incomplete")
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            (self.work_dir / f"{vid}.mkv").write_bytes(b"complete-video")
+            return _completed(cmd, returncode=0)
+
+        self.db.mark_queued(vid, "Good Video", "ch")
+        with (
+            patch.object(self.archiver, "_exec", side_effect=fake_exec),
+            patch("home_archive.archiver.shutil.disk_usage", return_value=SimpleNamespace(free=100 * 1024**3, total=500 * 1024**3)),
+        ):
+            done = asyncio.run(self.archiver.process_queue(limit=1))
+
+        self.assertEqual(done, 1)
+        row = self.db.get_video(vid)
+        assert row is not None
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual((existing_dir / f"{vid}.mkv").read_bytes(), b"complete-video")
+        self.assertFalse((self.work_dir / f"{vid}.mkv").exists())
+
+    def test_process_queue_enforces_separate_disk_thresholds(self) -> None:
+        self.config = Config(**{**self.config.__dict__, "work_min_free_gb": 30, "archive_min_free_gb": 400})
+        self.archiver.config = self.config
+        self.db.mark_queued("vid00000013", "Big Video", "ch")
+
+        def fake_usage(path: Path):
+            if path == self.work_dir:
+                return SimpleNamespace(free=100 * 1024**3, total=200 * 1024**3)
+            return SimpleNamespace(free=350 * 1024**3, total=4000 * 1024**3)
+
+        with patch("home_archive.archiver.shutil.disk_usage", side_effect=fake_usage):
+            done = asyncio.run(self.archiver.process_queue(limit=1))
+
+        self.assertEqual(done, 0)
+        self.assertTrue(any("여유 공간 부족" in msg for msg in self.alerts))
+        self.assertEqual(self.db.get_video("vid00000013")["status"], "queued")
+
+    def test_process_queue_aborts_when_sentinel_missing(self) -> None:
+        self.archiver.config = Config(**{**self.config.__dict__, "archive_mount_sentinel": ".mount_ok"})
+        self.db.mark_queued("vid00000014", "Unmounted", "ch")
+        done = asyncio.run(self.archiver.process_queue(limit=1))
+        self.assertEqual(done, 0)
+        self.assertTrue(any("저장소 접근 불가" in msg for msg in self.alerts))
+
+    def test_cleanup_orphans_preserves_protected_and_recent(self) -> None:
+        self.db.mark_queued("keep0000001", "Queued", "ch")
+        old_time = time.time() - 48 * 3600
+
+        orphan = self.work_dir / "gone0000001.f137.mp4.part"
+        orphan.write_bytes(b"old-orphan")
+        os.utime(orphan, (old_time, old_time))
+
+        protected = self.work_dir / "keep0000001.f137.mp4.part"
+        protected.write_bytes(b"active-part")
+        os.utime(protected, (old_time, old_time))
+
+        recent = self.work_dir / "new00000001.part"
+        recent.write_bytes(b"recent-part")
+
+        removed = self.archiver.cleanup_orphans()
+        self.assertEqual(removed, 1)
+        self.assertFalse(orphan.exists())
+        self.assertTrue(protected.exists())
+        self.assertTrue(recent.exists())
+
+    def test_rescan_skipped_requeues_matching_videos(self) -> None:
+        self.db.mark_skipped("skp00000001", "Skipped Vid", "https://www.youtube.com/@other")
+        self.archiver.config = Config(**{**self.config.__dict__, "keywords": ("신규키워드",)})
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            return _completed(cmd, stdout=json.dumps({"title": "Skipped Vid", "description": "신규키워드 포함", "tags": []}))
+
+        with patch.object(self.archiver, "_exec", side_effect=fake_exec):
+            checked, requeued = asyncio.run(self.archiver.rescan_skipped())
+
+        self.assertEqual((checked, requeued), (1, 1))
+        self.assertEqual(self.db.get_video("skp00000001")["status"], "queued")
+
+    def test_update_ytdlp_async_lock_and_results(self) -> None:
+        versions = iter(["2025.01.01", "2026.03.17", "2026.03.17", "2026.03.17", "2026.03.17"])
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            if "--version" in cmd:
+                return _completed(cmd, stdout=next(versions) + "\n")
+            if "fail" in self.archiver.config.ytdlp_update_cmd:
+                return _completed(cmd, returncode=1, stderr="pip failed")
+            return _completed(cmd, stdout="Successfully installed yt-dlp\n")
+
+        with patch.object(self.archiver, "_exec", side_effect=fake_exec):
+            r_updated = asyncio.run(self.archiver.update_ytdlp())
+            self.assertEqual(r_updated.status, "updated")
+            self.assertEqual(r_updated.message, "2025.01.01 → 2026.03.17")
+            self.assertFalse(self.archiver.lock.locked())
+
+            r_unchanged = asyncio.run(self.archiver.update_ytdlp())
+            self.assertEqual(r_unchanged.status, "unchanged")
+
+            self.archiver.config = Config(**{**self.config.__dict__, "ytdlp_update_cmd": "fail-cmd"})
+            r_failed = asyncio.run(self.archiver.update_ytdlp())
+            self.assertEqual(r_failed.status, "failed")
+            self.assertTrue(any("업데이트 실패" in msg for msg in self.alerts))
+
+        # Busy DB returns skipped without error
+        self.db.mark_downloading("busy0000001", "Busy", "ch")
+        r_skipped = asyncio.run(self.archiver.update_ytdlp())
+        self.assertEqual(r_skipped.status, "skipped")
+
+    def test_download_raises_cookie_auth_error_without_cookie_file(self) -> None:
+        self.archiver.config = Config(**{**self.config.__dict__, "cookies_file": None})
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            return _completed(cmd, returncode=1, stderr="ERROR: Private video")
+
+        with patch.object(self.archiver, "_exec", side_effect=fake_exec):
+            with self.assertRaises(CookieAuthError):
+                self.archiver._download("prv00000001")
+
+
+if __name__ == "__main__":
+    unittest.main()
