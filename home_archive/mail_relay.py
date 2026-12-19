@@ -223,13 +223,25 @@ class MailRelay:
 
     def sync_once(self) -> dict[str, int]:
         results: dict[str, int] = {}
+        errors: list[str] = []
         dst: Any | None = None
         try:
             for source in self.relay_config.sources:
-                forwarded, dst = self._sync_source(source, dst)
-                results[source.name] = forwarded
+                try:
+                    forwarded, dst = self._sync_source(source, dst)
+                    results[source.name] = forwarded
+                except Exception as exc:
+                    err_msg = f"{source.name}: {exc}"
+                    errors.append(err_msg)
+                    log.exception("Mail relay source '%s' failed", source.name)
+                    _safe_logout(dst)
+                    dst = None
         finally:
             _safe_logout(dst)
+        if errors and not results:
+            raise RuntimeError("; ".join(errors))
+        if errors:
+            self.last_error = f"메일 릴레이 일부 실패: {'; '.join(errors)[:160]}"
         return results
 
     def _ensure_target(self, dst: Any | None, label: str) -> Any:
@@ -270,11 +282,12 @@ class MailRelay:
             if not unseen:
                 return 0, dst
 
+            log.info("Found %d unseen mail(s) for source '%s' (sample=%s)", len(unseen), source.name, unseen[:5])
             dst = self._ensure_target(dst, source.target_label)
             for uid in unseen:
-                f_status, f_data = src.uid("FETCH", str(uid), "(RFC822)")
+                f_status, f_data = src.uid("FETCH", str(uid), "(BODY.PEEK[])")
                 if f_status != "OK":
-                    raise RuntimeError(f"메일 조회 실패 (UID {uid})")
+                    raise RuntimeError(f"메일 조회 실패 ({source.name} UID {uid})")
                 raw_bytes = _extract_fetch_bytes(f_data)
                 if raw_bytes is None:
                     log.warning("Empty message body for %s UID %s; skipping", source.name, uid)
