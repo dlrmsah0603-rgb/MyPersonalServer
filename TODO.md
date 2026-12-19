@@ -31,16 +31,16 @@
 
 ## 2. 2단계 — Fold3 Homedroid 실기기 검증 체크리스트
 
-- [ ] Alpine 패키지 설치: `apk add python3 py3-pip py3-virtualenv py3-setuptools ffmpeg yt-dlp py3-psutil`
-- [ ] venv 생성(`python3 -m venv --system-site-packages .venv`) 및 `pip install -e .` 동작 확인
-- [ ] `DATABASE_PATH`가 폰 내부 Linux 경로(`~/.local/share/home-archive/archive.sqlite3`)로 생성되는지 확인
+- [x] Alpine 패키지 설치: `apk add git python3 py3-pip py3-virtualenv py3-setuptools ffmpeg yt-dlp py3-psutil` (Alpine v3.25 / Python 3.14.11)
+- [x] venv 생성(`python3 -m venv --system-site-packages .venv`), `pip install -e .` 및 실기기 단위 테스트 51건 전체 통과 확인
+- [x] `DATABASE_PATH`가 폰 내부 Linux 경로(`~/.local/share/home-archive/archive.sqlite3`)로 생성되는지 확인
+- [x] `mail_relay.json` 작성 후 네이버 메일(5,000건)·보조 Gmail(5,734건) 첫 실행 기준선 시딩 및 신규 메일 실제 전달 검증 완료 (증분 UID 검색 적용, 타임아웃 해소)
+- [ ] `scripts/run-homedroid.sh` 백그라운드 상시 구동(`nohup`) 및 강제 종료 시 자동 재시작/시그널 전달 확인
+- [ ] 삼성 배터리 보호(최대 80% 충전 제한), 고속 충전 끄기, Homedroid 절전 예외 최종 확인
+- [ ] Discord 봇 설정(`DISCORD_TOKEN`, `DISCORD_ALLOWED_USER_IDS`, `DISCORD_GUILD_ID`, `DISCORD_ALERT_CHANNEL_ID`) 후 슬래시 명령 및 능동 알림 수신 검증
 - [ ] 유전원 USB 3.0 허브 연결 후 SN770M(`WORK_DIR`), 4TB HDD(`ARCHIVE_DIR`) exFAT 마운트 및 `.mount_ok` 센티넬 가드 검증
-- [ ] 삼성 배터리 보호(최대 80% 충전 제한), 고속 충전 끄기, Homedroid 절전 예외 설정
-- [ ] `scripts/run-homedroid.sh` 상시 실행 및 강제 종료 시 자동 재시작/시그널 전달 확인
 - [ ] 실제 공개 영상 1건 + 라이브 리플레이 1건 + 인증 필요 영상 1건 종단 테스트 (`IRyShow`/`VideoRyS`, `[채널명] {YYYY-MM-DD} {제목}.mp4`, `.mp4` remux/`.mkv` 폴백, EXDEV 원자적 이동)
-- [ ] Discord 슬래시 명령(`/status`, `/download`, `/channels`, `/channel_add`, `/channel_remove`, `/keywords`, `/keyword_add`, `/keyword_remove`, `/retry_failed`, `/rescan_skipped`, `/cookie_status`, `/cookie_update`) 및 능동 알림 수신 검증
 - [ ] `DB_BACKUP_DIR` 주기적 SQLite 백업 사본 정상 생성 및 복원 가능성 확인
-- [ ] `mail_relay.json` 작성 후 네이버 메일·보조 Gmail 첫 실행 기준선 시딩 및 신규 메일 1건 전달 검증
 - [ ] `ENABLE_LIVE_RECORDING=true` 전환 시 비공개 테스트 라이브 1건으로 감지/시작/종료(`SIGINT`)/`.mp4` remux/`IRyShow/` 이동 검증
 - [ ] `develop` CI(Python 3.11/3.12, `ruff`, `pytest`) 통과 확인 후 `master` 머지
 

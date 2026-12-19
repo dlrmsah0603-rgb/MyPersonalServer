@@ -1,0 +1,37 @@
+# 개발일지 (DEVLOG)
+
+## 2026-12-20 — 2단계 구현 및 갤럭시 Z 폴드3 실기기 메일 릴레이 검증 완료
+
+### 1. 설계 확정 (`/grill-me`) 및 2단계 기능 구현
+- 커밋 `79ef988` (`feat: 2단계 기능 구현(라이브·메일 릴레이·파일명 규칙·운영 제어)`)
+  - **보관 규칙**: 실시간 라이브·리플레이 → `ARCHIVE_DIR/IRyShow/`, 일반 영상 → `ARCHIVE_DIR/VideoRyS/`, 파일명 `[채널명] {YYYY-MM-DD} {제목}.mp4` + 무재인코딩 ffmpeg 스트림 복사 MP4 remux(`.mkv` 폴백).
+  - **라이브 녹화 매니저**: `ENABLE_LIVE_RECORDING=false` 기본 비활성, 본인 채널 `/streams` 감지 및 VOD 락과 분리된 비동기 서브프로세스 매니저(`home_archive/live.py`).
+  - **다중 소스 메일 릴레이**: 네이버 메일 + 보조 Gmail → 메인 Gmail IMAP `APPEND` (`home_archive/mail_relay.py`, `mail_relay.example.json`), 첫 실행 기준선 UID 시딩, 동일 계정 순환 전달 차단.
+  - **운영·제어 보강**: 첫 스캔 기준선 시딩(`seeded`), Discord 채널 동적 관리(`/channels`, `/channel_add`, `/channel_remove`), 원격 쿠키 갱신(`/cookie_update`, LF 정규화·`chmod 600`), SQLite `backup()` 주기 백업, 미분류 장문 에러 Gemini REST API 요약(민감 정보 마스킹).
+  - **운영 래퍼**: Alpine `ash`/`sh`용 시그널 전달·지수 백오프 재시작 스크립트(`scripts/run-homedroid.sh`).
+
+### 2. 실기기(갤럭시 Z 폴드3 · Homedroid Alpine) 설치 및 테스트
+- **환경**: Homedroid 내장 Alpine Linux v3.25 (`aarch64`), Python 3.14.11, `ffmpeg` 9.1, `deno` 2.9.8, `yt-dlp` 2026.12.12, `psutil` 7.2.2, `discord.py` 2.7.1.
+- `python3 -m venv --system-site-packages .venv` + `pip install -e .`로 C 확장 소스 빌드 없이 설치 성공.
+- 실기기에서 `python -W default -m unittest discover -s tests -v` **51개 테스트 전체 통과 (3.523s)**.
+
+### 3. 실기기 트러블슈팅 및 개선 커밋
+- **이슈 1 — Discord 미설정 상태에서 메일 릴레이 단독 실행 불가**
+  - 커밋 `461facc` (`feat: Discord 미설정 시 메일 릴레이 단독 실행 모드 지원`): `MAIL_RELAY_ENABLED=true`이면서 `DISCORD_TOKEN`/`DISCORD_ALLOWED_USER_IDS`가 비어 있으면 자동으로 메일 릴레이 단독 폴링 모드로 기동하도록 `home_archive/main.py` 개선.
+- **이슈 2 — 네이버 IMAP 60초 세션 타임아웃 (`imaplib.IMAP4.abort: Imap timeout.`)**
+  - 원인: 첫 실행 시딩(`naver` 5,000건, `sub_gmail` 5,734건) 이후 매 사이클마다 `UID SEARCH ALL` + 5,000건 개별 DB 조회에 **62초**가 걸려 네이버 IMAP의 60초 세션 타임아웃에 걸린 뒤 직후 `FETCH`에서 연결이 끊김.
+  - 커밋 `1ca9003`: `(RFC822)` → `(BODY.PEEK[])` 전환, 소스별 `try/except` 오류 격리, 미처리 건수/샘플 UID 로그 추가.
+  - 커밋 `61f53bb`: `database.py`에 `get_max_mail_uid()` 추가, 시딩 이후에는 `UID SEARCH UID <max_uid+1>:*` 증분 조회로 전환.
+  - **개선 결과**: 검색 시간 **62초 → 0.66초**(약 94배 단축), 타임아웃 완전 해소.
+
+### 4. 실기기 최종 검증 결과
+- `naver` (5,000건 시딩) 및 `sub_gmail` (5,734건 시딩) 기준선 등록 확인 (과거 메일 폭주 0건).
+- 신규 메일 수신 → 메인 Gmail 지정 라벨(`NAVER`, `SUB_GMAIL`) 실제 전달 및 확인 완료.
+
+---
+
+## 2026-12-19 — 1단계 안정화 패치 및 테스트/CI 도입
+- 커밋 `4721b5f` (`fix: 아카이브 안정성 보강, 재시도·알림 추가 및 테스트/CI 도입`)
+  - SQLite 기본 경로를 내부 Linux 경로로 이동(WAL→DELETE 폴백, 연결 누수 제거, 무손실 스키마 마이그레이션).
+  - 크로스-디바이스(`EXDEV`) 안전 원자적 파일 이동, `update_ytdlp()` `asyncio.Lock` 누락 수정 및 서브프로세스 CLI 전환.
+  - 지수 백오프 재시도(`failed`→`permanent_failed`), 마운트/센티넬 가드, 작업·보관 여유 공간 임계치 분리, URL 호스트 파싱 검증, 능동 알림, 표준 `unittest` 스위트 및 GitHub Actions CI(`ruff` + `pytest`) 도입.
