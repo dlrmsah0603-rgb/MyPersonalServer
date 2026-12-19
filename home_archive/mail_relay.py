@@ -267,16 +267,27 @@ class MailRelay:
                 raise RuntimeError(f"메일함 선택 실패: {source.source_folder}")
 
             uidvalidity = _read_uidvalidity(src)
-            status, data = src.uid("SEARCH", None, "ALL")
-            if status != "OK":
-                raise RuntimeError("UID 검색 실패")
-            uids = _parse_uid_list(data)
-
             if not self.db.has_mail_baseline(source.name):
+                status, data = src.uid("SEARCH", None, "ALL")
+                if status != "OK":
+                    raise RuntimeError("UID 검색 실패")
+                uids = _parse_uid_list(data)
                 self.db.record_mail_uids(source.name, uidvalidity, uids, "seeded")
                 self.db.set_mail_baseline(source.name, uidvalidity)
                 log.info("Seeded %d baseline mail UIDs for source '%s'", len(uids), source.name)
                 return 0, dst
+
+            max_uid = self.db.get_max_mail_uid(source.name, uidvalidity)
+            if max_uid is not None:
+                status, data = src.uid("SEARCH", None, "UID", f"{max_uid + 1}:*")
+                if status != "OK":
+                    raise RuntimeError("신규 UID 검색 실패")
+                uids = [uid for uid in _parse_uid_list(data) if uid > max_uid]
+            else:
+                status, data = src.uid("SEARCH", None, "ALL")
+                if status != "OK":
+                    raise RuntimeError("UID 검색 실패")
+                uids = _parse_uid_list(data)
 
             unseen = [uid for uid in uids if not self.db.is_mail_seen(source.name, uidvalidity, uid)]
             if not unseen:

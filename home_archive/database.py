@@ -402,6 +402,16 @@ class ArchiveDB:
                 is not None
             )
 
+    def get_max_mail_uid(self, source_name: str, uidvalidity: str) -> int | None:
+        with self.session() as db:
+            row = db.execute(
+                "SELECT MAX(uid) AS max_uid FROM mail_state WHERE source_name=? AND uidvalidity=?",
+                (source_name, uidvalidity),
+            ).fetchone()
+            if row is None or row["max_uid"] is None:
+                return None
+            return int(row["max_uid"])
+
     def record_mail_uids(self, source_name: str, uidvalidity: str, uids: Iterable[int], status: str) -> None:
         params = [(source_name, uidvalidity, int(uid), status) for uid in uids]
         if not params:
