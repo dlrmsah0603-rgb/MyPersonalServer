@@ -22,6 +22,8 @@ from home_archive.archiver import (
     format_cookie_status,
     is_auth_error,
     normalize,
+    remux_to_mp4,
+    validate_youtube_channel_url,
 )
 from home_archive.config import Config
 from home_archive.database import ArchiveDB
@@ -58,6 +60,45 @@ class HelperTests(unittest.TestCase):
         for url in invalid_urls:
             with self.assertRaises(ValueError, msg=url):
                 extract_youtube_video_id(url)
+
+    def test_validate_youtube_channel_url(self) -> None:
+        self.assertEqual(
+            validate_youtube_channel_url("https://www.youtube.com/@IRyS/streams"),
+            "https://www.youtube.com/@IRyS",
+        )
+        self.assertEqual(
+            validate_youtube_channel_url("https://youtube.com/channel/UC123456/videos/"),
+            "https://www.youtube.com/channel/UC123456",
+        )
+        with self.assertRaises(ValueError):
+            validate_youtube_channel_url("https://evil.example/@IRyS")
+        with self.assertRaises(ValueError):
+            validate_youtube_channel_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    def test_remux_to_mp4_success_and_mkv_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mkv = root / "sample.mkv"
+            mkv.write_bytes(b"mkv-data")
+
+            def ok_ffmpeg(cmd: list[str], *, timeout: int | None = None):
+                Path(cmd[-1]).write_bytes(b"mp4-data")
+                return _completed(cmd, returncode=0)
+
+            out = remux_to_mp4(mkv, exec_fn=ok_ffmpeg)
+            self.assertEqual(out.suffix, ".mp4")
+            self.assertEqual(out.read_bytes(), b"mp4-data")
+            self.assertFalse(mkv.exists())
+
+            mkv2 = root / "vp9.mkv"
+            mkv2.write_bytes(b"vp9-mkv-data")
+
+            def fail_ffmpeg(cmd: list[str], *, timeout: int | None = None):
+                return _completed(cmd, returncode=1, stderr="codec not supported in mp4")
+
+            fallback = remux_to_mp4(mkv2, exec_fn=fail_ffmpeg)
+            self.assertEqual(fallback, mkv2)
+            self.assertTrue(mkv2.exists())
 
     def test_is_auth_error(self) -> None:
         self.assertTrue(is_auth_error("ERROR: Sign in to confirm your age"))
@@ -172,6 +213,7 @@ class ArchiverTests(unittest.TestCase):
             max_retry_count=2,
             retry_base_minutes=10,
             orphan_max_age_hours=24,
+            seed_existing_on_first_scan=False,
         )
         self.alerts: list[str] = []
 
@@ -225,8 +267,9 @@ class ArchiverTests(unittest.TestCase):
         with patch.object(self.archiver, "_exec", side_effect=fake_exec):
             with self.assertRaises(Exception):
                 self.archiver._download("vid00000010")
-        self.assertEqual(len(calls), 1)
-        self.assertNotIn("--cookies", calls[0])
+        download_calls = [c for c in calls if "--dump-single-json" not in c]
+        self.assertEqual(len(download_calls), 1)
+        self.assertNotIn("--cookies", download_calls[0])
 
     def test_download_retries_with_cookies_and_alerts_on_auth_failure(self) -> None:
         calls: list[list[str]] = []
@@ -243,9 +286,10 @@ class ArchiverTests(unittest.TestCase):
             done = asyncio.run(self.archiver.process_queue(limit=1))
 
         self.assertEqual(done, 0)
-        self.assertEqual(len(calls), 2)
-        self.assertNotIn("--cookies", calls[0])
-        self.assertIn("--cookies", calls[1])
+        download_calls = [c for c in calls if "--dump-single-json" not in c]
+        self.assertEqual(len(download_calls), 2)
+        self.assertNotIn("--cookies", download_calls[0])
+        self.assertIn("--cookies", download_calls[1])
         self.assertTrue(any("쿠키 인증 오류" in msg for msg in self.alerts))
 
     def test_download_moves_completed_file_and_ignores_temp_in_archive(self) -> None:
@@ -255,6 +299,20 @@ class ArchiverTests(unittest.TestCase):
         (existing_dir / f"{vid}.mkv.part").write_bytes(b"incomplete")
 
         def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            if "--dump-single-json" in cmd:
+                return _completed(
+                    cmd,
+                    stdout=json.dumps({
+                        "title": "Good Video",
+                        "channel": "IRyS Ch.",
+                        "upload_date": "20261220",
+                        "is_live": False,
+                        "was_live": False,
+                    }),
+                )
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_bytes(b"remuxed-video")
+                return _completed(cmd, returncode=0)
             (self.work_dir / f"{vid}.mkv").write_bytes(b"complete-video")
             return _completed(cmd, returncode=0)
 
@@ -269,8 +327,78 @@ class ArchiverTests(unittest.TestCase):
         row = self.db.get_video(vid)
         assert row is not None
         self.assertEqual(row["status"], "completed")
-        self.assertEqual((existing_dir / f"{vid}.mkv").read_bytes(), b"complete-video")
+        saved = Path(str(row["file_path"]))
+        self.assertEqual(saved.parent.name, "VideoRyS")
+        self.assertEqual(saved.name, "[IRyS Ch] 2026-12-20 Good Video.mp4")
+        self.assertEqual(saved.read_bytes(), b"remuxed-video")
         self.assertFalse((self.work_dir / f"{vid}.mkv").exists())
+
+    def test_scan_seeds_existing_videos_on_first_run(self) -> None:
+        self.archiver.config = Config(**{**self.config.__dict__, "seed_existing_on_first_scan": True})
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            if "--flat-playlist" in cmd:
+                if "@owner" in cmd[-1]:
+                    return _completed(cmd, stdout=json.dumps({"entries": [{"id": "old00000001", "title": "Old"}]}))
+                return _completed(cmd, stdout=json.dumps({"entries": []}))
+            raise AssertionError(f"Unexpected command during seeding: {cmd}")
+
+        with patch.object(self.archiver, "_exec", side_effect=fake_exec):
+            added = asyncio.run(self.archiver.scan())
+
+        self.assertEqual(added, 0)
+        self.assertEqual(self.db.get_video("old00000001")["status"], "seeded")
+        self.assertTrue(self.db.is_channel_seeded("https://www.youtube.com/@owner"))
+
+    def test_download_classifies_was_live_into_iryshow_and_mkv_fallback(self) -> None:
+        vid = "liv00000022"
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            if "--dump-single-json" in cmd:
+                return _completed(
+                    cmd,
+                    stdout=json.dumps({
+                        "title": "Night Karaoke",
+                        "channel": "IRyS Ch.",
+                        "upload_date": "20261219",
+                        "was_live": True,
+                    }),
+                )
+            if cmd[0] == "ffmpeg":
+                return _completed(cmd, returncode=1, stderr="incompatible codec")
+            (self.work_dir / f"{vid}.mkv").write_bytes(b"vp9-live")
+            return _completed(cmd, returncode=0)
+
+        with patch.object(self.archiver, "_exec", side_effect=fake_exec):
+            saved = self.archiver._download(vid)
+
+        self.assertEqual(saved.parent.name, "IRyShow")
+        self.assertEqual(saved.name, "[IRyS Ch] 2026-12-19 Night Karaoke.mkv")
+        self.assertEqual(saved.read_bytes(), b"vp9-live")
+
+    def test_permanent_failed_appends_gemini_summary(self) -> None:
+        self.archiver.config = Config(**{
+            **self.config.__dict__,
+            "max_retry_count": 0,
+            "gemini_api_key": "AIzaSyTest12345678901234567890",
+        })
+        long_err = "ERROR: " + ("something broke badly " * 20)
+        self.db.mark_queued("err00000001", "Broken", "ch")
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            if "--dump-single-json" in cmd:
+                return _completed(cmd, stdout=json.dumps({"title": "Broken"}))
+            return _completed(cmd, returncode=1, stderr=long_err)
+
+        with (
+            patch.object(self.archiver, "_exec", side_effect=fake_exec),
+            patch("home_archive.archiver.shutil.disk_usage", return_value=SimpleNamespace(free=100 * 1024**3, total=500 * 1024**3)),
+            patch("home_archive.archiver.summarize_error_log", return_value="핵심 원인 요약"),
+        ):
+            done = asyncio.run(self.archiver.process_queue(limit=1))
+
+        self.assertEqual(done, 0)
+        self.assertTrue(any("요약: 핵심 원인 요약" in msg for msg in self.alerts))
 
     def test_process_queue_enforces_separate_disk_thresholds(self) -> None:
         self.config = Config(**{**self.config.__dict__, "work_min_free_gb": 30, "archive_min_free_gb": 400})

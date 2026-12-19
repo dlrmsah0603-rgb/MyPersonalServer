@@ -66,6 +66,34 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.work_min_free_gb, 75)
         self.assertEqual(cfg.archive_min_free_gb, 75)
 
+    def test_phase2_options_and_defaults(self) -> None:
+        env = {
+            "HOME": "/tmp/fakehome",
+            "USERPROFILE": "/tmp/fakehome",
+            "SEED_EXISTING_ON_FIRST_SCAN": "false",
+            "ENABLE_LIVE_RECORDING": "true",
+            "LIVE_POLL_INTERVAL_MINUTES": "1",
+            "LIVE_MAX_CONCURRENT": "9",
+            "DB_BACKUP_DIR": "/tmp/backups",
+            "DB_BACKUP_INTERVAL_HOURS": "12",
+            "GEMINI_API_KEY": "AIzaTest",
+            "MAIL_RELAY_ENABLED": "true",
+            "MAIL_RELAY_CONFIG": "/tmp/mail_relay.json",
+            "MAIL_POLL_INTERVAL_MINUTES": "3",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Config.from_env()
+        self.assertFalse(cfg.seed_existing_on_first_scan)
+        self.assertTrue(cfg.enable_live_recording)
+        self.assertEqual(cfg.live_poll_interval_minutes, 2)
+        self.assertEqual(cfg.live_max_concurrent, 4)
+        self.assertEqual(str(cfg.db_backup_dir).replace("\\", "/"), "/tmp/backups")
+        self.assertEqual(cfg.db_backup_interval_hours, 12)
+        self.assertEqual(cfg.gemini_api_key, "AIzaTest")
+        self.assertTrue(cfg.mail_relay_enabled)
+        self.assertEqual(str(cfg.mail_relay_config_path).replace("\\", "/"), "/tmp/mail_relay.json")
+        self.assertEqual(cfg.mail_poll_interval_minutes, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

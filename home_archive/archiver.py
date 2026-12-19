@@ -16,10 +16,18 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .config import Config
 from .database import ArchiveDB
+from .naming import (
+    build_archive_filename,
+    classify_archive_subfolder,
+    format_upload_date,
+    resolve_collision_path,
+)
+from .summarizer import summarize_error_log
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +38,12 @@ _ALLOWED_YOUTUBE_HOSTS = frozenset({
     "music.youtube.com",
     "youtu.be",
 })
+_ALLOWED_CHANNEL_HOSTS = frozenset({
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+})
+_CHANNEL_SUFFIX_RE = re.compile(r"/(?:videos|streams|shorts|featured|live)/?$", re.IGNORECASE)
 _VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 _AUTH_ERROR_PATTERNS = (
     "sign in to confirm",
@@ -105,6 +119,75 @@ def extract_youtube_video_id(url: str) -> str:
     if not _VIDEO_ID_RE.fullmatch(candidate):
         raise ValueError("영상 ID를 확인할 수 없습니다.")
     return candidate
+
+
+def validate_youtube_channel_url(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError("http/https URL만 지원합니다.")
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_CHANNEL_HOSTS:
+        raise ValueError("YouTube 채널 URL만 지원합니다.")
+    path = _CHANNEL_SUFFIX_RE.sub("", parsed.path.rstrip("/"))
+    parts = [part for part in path.split("/") if part]
+    if not parts:
+        raise ValueError("올바른 YouTube 채널 경로가 아닙니다.")
+    if parts[0].startswith("@") and len(parts[0]) > 1:
+        canonical_path = f"/{parts[0]}"
+    elif parts[0] in {"channel", "c", "user"} and len(parts) >= 2:
+        canonical_path = f"/{parts[0]}/{parts[1]}"
+    else:
+        raise ValueError("채널 URL은 /@핸들, /channel/ID, /c/이름, /user/이름 형식이어야 합니다.")
+    return f"https://www.youtube.com{canonical_path}"
+
+
+def remux_to_mp4(
+    source: Path,
+    *,
+    exec_fn: Callable[..., subprocess.CompletedProcess[str]],
+    timeout: int = 1800,
+) -> Path:
+    if source.suffix.lower() == ".mp4":
+        return source
+    mp4_tmp = source.with_name(f"{source.stem}.remux.mp4")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(source),
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(mp4_tmp),
+    ]
+    try:
+        proc = exec_fn(cmd, timeout=timeout)
+    except Exception as exc:
+        log.warning("ffmpeg remux to mp4 raised (%s); keeping %s", exc, source.name)
+        if mp4_tmp.exists():
+            try:
+                mp4_tmp.unlink()
+            except OSError:
+                pass
+        return source
+
+    if proc.returncode == 0 and mp4_tmp.is_file() and mp4_tmp.stat().st_size > 0:
+        final_mp4 = source.with_suffix(".mp4")
+        mp4_tmp.replace(final_mp4)
+        try:
+            source.unlink()
+        except OSError:
+            log.warning("Failed to remove intermediate file after mp4 remux: %s", source)
+        return final_mp4
+
+    log.warning("ffmpeg stream-copy remux to mp4 failed for %s; falling back to %s", source.name, source.suffix)
+    if mp4_tmp.exists():
+        try:
+            mp4_tmp.unlink()
+        except OSError:
+            pass
+    return source
 
 
 def is_auth_error(message: str) -> bool:
@@ -309,9 +392,17 @@ class Archiver:
         ])
         if not info:
             return 0
-        for item in info.get("entries") or []:
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
+        entries = [item for item in (info.get("entries") or []) if isinstance(item, dict) and item.get("id")]
+        if self.config.seed_existing_on_first_scan and not self.db.is_channel_seeded(channel_url):
+            for item in entries:
+                video_id = str(item["id"])
+                if not self.db.seen(video_id):
+                    title = str(item.get("title") or video_id)
+                    self.db.mark_seeded(video_id, title, channel_url)
+            self.db.mark_channel_seeded(channel_url)
+            log.info("Seeded %d existing videos for channel %s", len(entries), channel_url)
+            return 0
+        for item in entries:
             video_id = str(item["id"])
             if self.db.seen(video_id):
                 continue
@@ -454,7 +545,17 @@ class Archiver:
                     self.last_error = f"다운로드 오류: {title} ({message[:120]})"
                     log.exception("Download failed for %s (%s, attempt %d)", video_id, status, retries)
                     if status == "permanent_failed":
-                        await self._notify(f"영구 실패 ({retries}회 시도): {title} — {message[:180]}")
+                        alert_msg = f"영구 실패 ({retries}회 시도): {title} — {message[:180]}"
+                        if self.config.gemini_api_key and len(message) >= 300:
+                            summary = await asyncio.to_thread(
+                                summarize_error_log,
+                                message,
+                                api_key=self.config.gemini_api_key,
+                                model=self.config.gemini_summary_model,
+                            )
+                            if summary:
+                                alert_msg += f"\n요약: {summary}"
+                        await self._notify(alert_msg)
             return done
 
     def _download_args(self, url: str, *, authenticated: bool = False) -> list[str]:
@@ -465,8 +566,6 @@ class Archiver:
             "bestvideo+bestaudio/best",
             "--merge-output-format",
             "mkv",
-            "--remux-video",
-            "mkv",
             "--continue",
             "--no-overwrites",
             "--output",
@@ -476,6 +575,29 @@ class Archiver:
             args.extend(["--cookies", str(self.config.cookies_file)])
         args.append(url)
         return args
+
+    def _fetch_video_metadata(self, video_id: str) -> dict[str, Any]:
+        base_args = [
+            "--dump-single-json",
+            "--skip-download",
+            "--no-playlist",
+            "--no-warnings",
+            "--quiet",
+        ]
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        try:
+            return self._extract_json([*base_args, url])
+        except Exception as exc:
+            if (
+                is_auth_error(str(exc))
+                and self.config.cookies_file
+                and self.config.cookies_file.is_file()
+            ):
+                try:
+                    return self._extract_json([*base_args, "--cookies", str(self.config.cookies_file), url])
+                except Exception:
+                    return {}
+            return {}
 
     def _find_existing_archive(self, video_id: str) -> Path | None:
         target_dir = self.config.archive_dir / video_id[:2]
@@ -492,10 +614,16 @@ class Archiver:
 
     def _download(self, video_id: str) -> Path:
         self._check_storages()
+        row = self.db.get_video(video_id)
+        if row and row.get("file_path"):
+            recorded_path = Path(str(row["file_path"]))
+            if recorded_path.is_file() and recorded_path.suffix.lower() not in _TEMP_ARCHIVE_SUFFIXES:
+                return recorded_path
         existing = self._find_existing_archive(video_id)
         if existing is not None:
             return existing
 
+        metadata = self._fetch_video_metadata(video_id)
         url = f"https://www.youtube.com/watch?v={video_id}"
         proc = self._exec(self._ytdlp_base_cmd() + self._download_args(url))
         if proc.returncode != 0:
@@ -523,8 +651,34 @@ class Archiver:
         if not candidates:
             raise DownloadError("다운로드 완료 파일을 찾지 못했습니다")
         source = max(candidates, key=lambda p: p.stat().st_mtime)
-        target_dir = self.config.archive_dir / video_id[:2]
-        return atomic_move_file(source, target_dir)
+        final_work_file = remux_to_mp4(source, exec_fn=self._exec)
+
+        subfolder = classify_archive_subfolder(metadata)
+        channel_name = str(
+            metadata.get("channel")
+            or metadata.get("uploader")
+            or (row["channel"] if row else "")
+            or "channel"
+        )
+        title = str(metadata.get("title") or (row["title"] if row else video_id) or video_id)
+        upload_date = format_upload_date(
+            metadata.get("upload_date") if isinstance(metadata.get("upload_date"), str) else None,
+            metadata.get("timestamp") if isinstance(metadata.get("timestamp"), (int, float)) else None,
+        )
+        target_dir = self.config.archive_dir / subfolder
+        target_dir.mkdir(parents=True, exist_ok=True)
+        filename = build_archive_filename(channel_name, upload_date, title, final_work_file.suffix.lstrip("."))
+        target_path = resolve_collision_path(target_dir, filename)
+        return atomic_move_file(final_work_file, target_dir, target_name=target_path.name)
+
+    def backup_database(self) -> Path | None:
+        if not self.config.db_backup_dir:
+            return None
+        ensure_storage_ready(
+            self.config.db_backup_dir,
+            require_mount=self.config.require_mount_check,
+        )
+        return self.db.backup_to(self.config.db_backup_dir / "archive.backup.sqlite3")
 
     def cleanup_orphans(self) -> int:
         if not self.config.work_dir.is_dir():

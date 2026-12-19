@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
@@ -15,13 +17,19 @@ from .archiver import (
     collect_system_metrics,
     extract_youtube_video_id,
     normalize,
+    validate_youtube_channel_url,
 )
 from .config import Config
 from .database import ArchiveDB
 
+if TYPE_CHECKING:
+    from .live import LiveManager
+    from .mail_relay import MailRelay
+
 log = logging.getLogger(__name__)
 
 _UPDATE_RETRY_DELAY_SECONDS = 6 * 3600
+_MAX_COOKIE_BYTES = 512 * 1024
 
 
 def merge_keyword_add(existing: list[str], raw_keyword: str) -> tuple[list[str], bool]:
@@ -48,6 +56,49 @@ def merge_keyword_remove(existing: list[str], raw_keyword: str) -> tuple[list[st
     return updated, len(updated) != len(existing)
 
 
+def validate_cookie_content(raw_bytes: bytes, *, max_bytes: int = _MAX_COOKIE_BYTES) -> str:
+    if not raw_bytes:
+        raise ValueError("쿠키 파일이 비어 있습니다.")
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"쿠키 파일 크기가 너무 큽니다 (최대 {max_bytes // 1024} KB).")
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("UTF-8 텍스트 형식의 Netscape cookies.txt 파일만 허용됩니다.") from exc
+
+    lines = [line for line in text.splitlines() if line.strip()]
+    has_header = any(
+        line.startswith("# Netscape HTTP Cookie File") or line.startswith("# HTTP Cookie File")
+        for line in lines[:5]
+    )
+    has_cookie_row = any(
+        (not line.startswith("#") or line.startswith("#HttpOnly_")) and len(line.split("\t")) == 7
+        for line in lines
+    )
+    if not has_header and not has_cookie_row:
+        raise ValueError("Netscape cookies.txt 형식이 아닙니다.")
+    return text
+
+
+def write_cookie_file_safely(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp")
+    try:
+        tmp.write_text(content.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
+        if os.name == "posix":
+            os.chmod(tmp, 0o600)
+        tmp.replace(target)
+        if os.name == "posix":
+            os.chmod(target, 0o600)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
 def format_disk_usage(label: str, path: Path) -> str:
     try:
         usage = shutil.disk_usage(path)
@@ -57,12 +108,25 @@ def format_disk_usage(label: str, path: Path) -> str:
 
 
 class ArchiveBot(commands.Bot):
-    def __init__(self, config: Config, db: ArchiveDB, archiver: Archiver) -> None:
+    def __init__(
+        self,
+        config: Config,
+        db: ArchiveDB,
+        archiver: Archiver,
+        live_manager: LiveManager | None = None,
+        mail_relay: MailRelay | None = None,
+    ) -> None:
         super().__init__(command_prefix="!", intents=discord.Intents.none())
         self.config = config
         self.db = db
         self.archiver = archiver
+        self.live_manager = live_manager
+        self.mail_relay = mail_relay
         self.archiver.on_alert = self.send_alert
+        if self.live_manager is not None:
+            self.live_manager.on_alert = self.send_alert
+        if self.mail_relay is not None:
+            self.mail_relay.on_alert = self.send_alert
         self._bg_tasks: set[asyncio.Task[object]] = set()
 
     def schedule_task(self, coro: object) -> asyncio.Task[object]:
@@ -92,9 +156,19 @@ class ArchiveBot(commands.Bot):
         else:
             await self.tree.sync()
         self.maintenance.start()
+        if self.live_manager is not None and self.config.enable_live_recording:
+            self.live_poll.change_interval(minutes=self.config.live_poll_interval_minutes)
+            self.live_poll.start()
+        if self.mail_relay is not None and self.config.mail_relay_enabled:
+            self.mail_poll.change_interval(minutes=self.config.mail_poll_interval_minutes)
+            self.mail_poll.start()
 
     async def close(self) -> None:
         self.maintenance.cancel()
+        self.live_poll.cancel()
+        self.mail_poll.cancel()
+        if self.live_manager is not None:
+            await self.live_manager.stop_all()
         await super().close()
 
     async def on_ready(self) -> None:
@@ -107,6 +181,24 @@ class ArchiveBot(commands.Bot):
             await self.archiver.process_queue()
             await asyncio.to_thread(self.archiver.cleanup_orphans)
             now = time.time()
+
+            if self.config.db_backup_dir is not None:
+                last_backup = float(self.db.get_setting("last_db_backup_epoch", "0") or 0)
+                backup_interval = self.config.db_backup_interval_hours * 3600
+                if now - last_backup >= backup_interval:
+                    try:
+                        backup_path = await asyncio.to_thread(self.archiver.backup_database)
+                        if backup_path is not None:
+                            self.db.set_setting("last_db_backup_epoch", str(now))
+                            self.db.set_setting(
+                                "last_db_backup_result",
+                                f"성공 ({time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(now))})",
+                            )
+                    except Exception as exc:
+                        log.exception("SQLite backup failed")
+                        self.db.set_setting("last_db_backup_result", f"실패 ({type(exc).__name__})")
+                        await self.send_alert(f"DB 백업 실패: {str(exc)[:180]}")
+
             last = float(self.db.get_setting("last_update_epoch", "0") or 0)
             next_retry = float(self.db.get_setting("next_update_retry_epoch", "0") or 0)
             interval = self.config.update_interval_hours * 3600
@@ -126,9 +218,41 @@ class ArchiveBot(commands.Bot):
     async def before_maintenance(self) -> None:
         await self.wait_until_ready()
 
+    @tasks.loop(minutes=5)
+    async def live_poll(self) -> None:
+        if self.live_manager is None:
+            return
+        try:
+            await self.live_manager.poll_live_channels()
+        except Exception:
+            log.exception("Live polling cycle failed")
 
-def create_bot(config: Config, db: ArchiveDB, archiver: Archiver) -> ArchiveBot:
-    bot = ArchiveBot(config, db, archiver)
+    @live_poll.before_loop
+    async def before_live_poll(self) -> None:
+        await self.wait_until_ready()
+
+    @tasks.loop(minutes=5)
+    async def mail_poll(self) -> None:
+        if self.mail_relay is None:
+            return
+        try:
+            await self.mail_relay.sync_async()
+        except Exception:
+            log.exception("Mail relay cycle failed")
+
+    @mail_poll.before_loop
+    async def before_mail_poll(self) -> None:
+        await self.wait_until_ready()
+
+
+def create_bot(
+    config: Config,
+    db: ArchiveDB,
+    archiver: Archiver,
+    live_manager: LiveManager | None = None,
+    mail_relay: MailRelay | None = None,
+) -> ArchiveBot:
+    bot = ArchiveBot(config, db, archiver, live_manager=live_manager, mail_relay=mail_relay)
 
     async def respond(interaction: discord.Interaction, content: str) -> None:
         if interaction.response.is_done():
@@ -151,6 +275,11 @@ def create_bot(config: Config, db: ArchiveDB, archiver: Archiver) -> ArchiveBot:
         # Config is immutable; update the active matcher for immediate effect.
         object.__setattr__(config, "keywords", tuple(values))
 
+    def _save_channels(channels: tuple[str, ...], owner_channels: frozenset[str]) -> None:
+        db.save_channels(channels, owner_channels)
+        object.__setattr__(config, "channels", channels)
+        object.__setattr__(config, "owner_channels", owner_channels)
+
     @bot.tree.command(name="status", description="서버와 아카이빙 상태를 확인합니다")
     async def status(interaction: discord.Interaction) -> None:
         if not await authorized(interaction):
@@ -158,14 +287,20 @@ def create_bot(config: Config, db: ArchiveDB, archiver: Archiver) -> ArchiveBot:
         counts = db.counts_by_status()
         metrics = collect_system_metrics()
         recent = db.recent(4)
+        live_text = live_manager.status_summary() if live_manager is not None else "비활성"
+        mail_text = mail_relay.status_summary() if mail_relay is not None else "비활성"
+        backup_text = db.get_setting("last_db_backup_result", "미설정" if config.db_backup_dir is None else "기록 없음")
         lines = [
             format_disk_usage("임시 드라이브 여유", config.work_dir),
             format_disk_usage("보관 드라이브 여유", config.archive_dir),
             (
                 f"상태: 진행 {counts.get('downloading', 0)} · 대기 {counts.get('queued', 0)} · "
                 f"완료 {counts.get('completed', 0)} · 실패 {counts.get('failed', 0)} · "
-                f"영구실패 {counts.get('permanent_failed', 0)} · 건너뜀 {counts.get('skipped', 0)}"
+                f"영구실패 {counts.get('permanent_failed', 0)} · 건너뜀 {counts.get('skipped', 0)} · "
+                f"시딩 {counts.get('seeded', 0)}"
             ),
+            f"라이브 녹화: {live_text} · 메일 릴레이: {mail_text}",
+            f"DB 백업: {backup_text}",
         ]
         if metrics:
             metric_parts = []
@@ -222,6 +357,73 @@ def create_bot(config: Config, db: ArchiveDB, archiver: Archiver) -> ArchiveBot:
             await interaction.followup.send(f"대기열에 추가했습니다: `{video_id}` (즉시 처리 예약)", ephemeral=True)
         except Exception as exc:
             await interaction.followup.send(f"요청 실패: {exc}", ephemeral=True)
+
+    @bot.tree.command(name="channels", description="모니터링 중인 YouTube 채널 목록을 봅니다")
+    async def channels(interaction: discord.Interaction) -> None:
+        if not await authorized(interaction):
+            return
+        if not config.channels:
+            await respond(interaction, "등록된 채널이 없습니다.")
+            return
+        owner_set = {item.rstrip("/") for item in config.owner_channels}
+        lines = [
+            f"{'[본인]' if url.rstrip('/') in owner_set else '[타채널]'} {url}"
+            for url in config.channels
+        ]
+        await respond(interaction, "\n".join(lines))
+
+    @bot.tree.command(name="channel_add", description="모니터링할 YouTube 채널을 추가합니다")
+    @app_commands.describe(
+        url="YouTube 채널 URL (/@핸들, /channel/ID 등)",
+        is_owner="본인 채널 여부 (true면 키워드 필터 없이 수집·라이브 대상)",
+        seed_existing="첫 스캔 시 기존 영상을 건너뛸지 여부 (기본 true)",
+    )
+    async def channel_add(
+        interaction: discord.Interaction,
+        url: str,
+        is_owner: bool = False,
+        seed_existing: bool = True,
+    ) -> None:
+        if not await authorized(interaction):
+            return
+        try:
+            canonical = validate_youtube_channel_url(url)
+        except ValueError as exc:
+            await respond(interaction, str(exc))
+            return
+        existing = [item.rstrip("/") for item in config.channels]
+        owners = {item.rstrip("/") for item in config.owner_channels}
+        if canonical not in existing:
+            existing.append(canonical)
+        if is_owner:
+            owners.add(canonical)
+        else:
+            owners.discard(canonical)
+        _save_channels(tuple(existing), frozenset(owners))
+        if not seed_existing:
+            db.mark_channel_seeded(canonical)
+        await respond(
+            interaction,
+            f"채널을 저장했습니다: {canonical} ({'본인' if is_owner else '타채널'}, "
+            f"초기 시딩 {'ON' if seed_existing else 'OFF'})",
+        )
+
+    @bot.tree.command(name="channel_remove", description="모니터링 중인 YouTube 채널을 삭제합니다")
+    async def channel_remove(interaction: discord.Interaction, url: str) -> None:
+        if not await authorized(interaction):
+            return
+        try:
+            canonical = validate_youtube_channel_url(url)
+        except ValueError:
+            canonical = url.strip().rstrip("/")
+        existing = [item.rstrip("/") for item in config.channels]
+        if canonical not in existing:
+            await respond(interaction, "일치하는 채널을 찾지 못했습니다.")
+            return
+        updated = tuple(item for item in existing if item != canonical)
+        owners = frozenset(item.rstrip("/") for item in config.owner_channels if item.rstrip("/") != canonical)
+        _save_channels(updated, owners)
+        await respond(interaction, f"채널을 삭제했습니다: {canonical}")
 
     @bot.tree.command(name="keywords", description="타 채널 아카이빙 키워드를 봅니다")
     async def keywords(interaction: discord.Interaction) -> None:
@@ -286,5 +488,28 @@ def create_bot(config: Config, db: ArchiveDB, archiver: Archiver) -> ArchiveBot:
         if not await authorized(interaction):
             return
         await respond(interaction, f"쿠키 상태: {archiver.cookie_status()}\n파일 경로는 채팅에 표시하지 않습니다.")
+
+    @bot.tree.command(name="cookie_update", description="Netscape cookies.txt 첨부 파일로 인증 쿠키를 갱신합니다")
+    @app_commands.describe(file="Netscape 형식 cookies.txt 파일 (권한 600으로 저장, 경로/내용 미노출)")
+    async def cookie_update(interaction: discord.Interaction, file: discord.Attachment) -> None:
+        if not await authorized(interaction):
+            return
+        if config.cookies_file is None:
+            await respond(interaction, "COOKIES_FILE 경로가 설정되어 있지 않습니다.")
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            raw = await file.read()
+            content = validate_cookie_content(raw)
+            write_cookie_file_safely(config.cookies_file, content)
+            await interaction.followup.send(
+                f"쿠키 파일을 안전하게 갱신했습니다.\n상태: {archiver.cookie_status()}",
+                ephemeral=True,
+            )
+        except ValueError as exc:
+            await interaction.followup.send(f"갱신 거부: {exc}", ephemeral=True)
+        except Exception as exc:
+            log.exception("Failed to update cookie file")
+            await interaction.followup.send(f"쿠키 갱신 실패: {type(exc).__name__}", ephemeral=True)
 
     return bot

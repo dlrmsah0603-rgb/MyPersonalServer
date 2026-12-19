@@ -87,6 +87,33 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(db.has_setting("keywords"))
         self.assertEqual(db.get_setting("keywords", "fallback"), "")
 
+    def test_seeded_channels_persistence_and_backup(self) -> None:
+        db = ArchiveDB(self.db_path)
+        self.assertFalse(db.is_channel_seeded("https://www.youtube.com/@owner"))
+        db.mark_channel_seeded("https://www.youtube.com/@owner/")
+        self.assertTrue(db.is_channel_seeded("https://www.youtube.com/@owner"))
+
+        db.mark_seeded("seed0000001", "Seeded Video", "https://www.youtube.com/@owner")
+        self.assertEqual(db.get_video("seed0000001")["status"], "seeded")
+        self.assertEqual(db.list_skipped(), [])
+
+        self.assertFalse(db.has_saved_channels())
+        db.save_channels(
+            ("https://www.youtube.com/@owner/", "https://www.youtube.com/@other"),
+            frozenset({"https://www.youtube.com/@owner/"}),
+        )
+        self.assertTrue(db.has_saved_channels())
+        channels, owners = db.load_channels()
+        self.assertEqual(channels, ("https://www.youtube.com/@owner", "https://www.youtube.com/@other"))
+        self.assertEqual(owners, frozenset({"https://www.youtube.com/@owner"}))
+
+        backup_path = Path(self.tmpdir.name) / "backups" / "archive.backup.sqlite3"
+        result = db.backup_to(backup_path)
+        self.assertEqual(result, backup_path)
+        self.assertTrue(backup_path.is_file())
+        restored = ArchiveDB(backup_path)
+        self.assertEqual(restored.get_video("seed0000001")["status"], "seeded")
+
 
 if __name__ == "__main__":
     unittest.main()

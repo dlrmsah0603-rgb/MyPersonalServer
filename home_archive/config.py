@@ -59,6 +59,17 @@ class Config:
     work_mount_sentinel: str = ""
     archive_mount_sentinel: str = ""
     ytdlp_update_cmd: str = ""
+    seed_existing_on_first_scan: bool = True
+    enable_live_recording: bool = False
+    live_poll_interval_minutes: int = 5
+    live_max_concurrent: int = 2
+    db_backup_dir: Path | None = None
+    db_backup_interval_hours: int = 24
+    gemini_api_key: str = ""
+    gemini_summary_model: str = "gemini-2.5-flash-lite"
+    mail_relay_enabled: bool = False
+    mail_relay_config_path: Path | None = None
+    mail_poll_interval_minutes: int = 5
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -68,6 +79,8 @@ class Config:
         db_raw = os.getenv("DATABASE_PATH", "").strip()
         database_path = Path(db_raw).expanduser() if db_raw else default_database_path()
         cookie_value = os.getenv("COOKIES_FILE", "").strip()
+        db_backup_raw = os.getenv("DB_BACKUP_DIR", "").strip()
+        mail_cfg_raw = os.getenv("MAIL_RELAY_CONFIG", "").strip()
         min_free_gb = _int_env("MIN_FREE_GB", 20, minimum=1)
         work_min_free_gb = _int_env("WORK_MIN_FREE_GB", min_free_gb, minimum=1)
         archive_min_free_gb = _int_env("ARCHIVE_MIN_FREE_GB", min_free_gb, minimum=1)
@@ -96,4 +109,15 @@ class Config:
             work_mount_sentinel=os.getenv("WORK_MOUNT_SENTINEL", "").strip(),
             archive_mount_sentinel=os.getenv("ARCHIVE_MOUNT_SENTINEL", "").strip(),
             ytdlp_update_cmd=os.getenv("YTDLP_UPDATE_CMD", "").strip(),
+            seed_existing_on_first_scan=_bool_env("SEED_EXISTING_ON_FIRST_SCAN", True),
+            enable_live_recording=_bool_env("ENABLE_LIVE_RECORDING", False),
+            live_poll_interval_minutes=_int_env("LIVE_POLL_INTERVAL_MINUTES", 5, minimum=2),
+            live_max_concurrent=min(4, _int_env("LIVE_MAX_CONCURRENT", 2, minimum=1)),
+            db_backup_dir=Path(db_backup_raw).expanduser() if db_backup_raw else None,
+            db_backup_interval_hours=_int_env("DB_BACKUP_INTERVAL_HOURS", 24, minimum=1),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_summary_model=os.getenv("GEMINI_SUMMARY_MODEL", "gemini-2.5-flash-lite").strip() or "gemini-2.5-flash-lite",
+            mail_relay_enabled=_bool_env("MAIL_RELAY_ENABLED", False),
+            mail_relay_config_path=Path(mail_cfg_raw).expanduser() if mail_cfg_raw else None,
+            mail_poll_interval_minutes=_int_env("MAIL_POLL_INTERVAL_MINUTES", 5, minimum=1),
         )

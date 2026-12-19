@@ -1,0 +1,34 @@
+{
+  "target": {
+    "imap_host": "imap.gmail.com",
+    "imap_port": 993,
+    "username": "main-account@gmail.com",
+    "password": "GMAIL_APP_PASSWORD"
+  },
+  "sources": [
+    {
+      "name": "naver",
+      "imap_host": "imap.naver.com",
+      "imap_port": 993,
+      "username": "your-id@naver.com",
+      "password": "NAVER_APP_PASSWORD",
+      "source_folder": "INBOX",
+      "target_label": "NAVER",
+      "subject_prefix": "",
+      "allowed_senders": [],
+      "subject_keywords": []
+    },
+    {
+      "name": "sub_gmail",
+      "imap_host": "imap.gmail.com",
+      "imap_port": 993,
+      "username": "sub-account@gmail.com",
+      "password": "SUB_GMAIL_APP_PASSWORD",
+      "source_folder": "INBOX",
+      "target_label": "SUB_GMAIL",
+      "subject_prefix": "",
+      "allowed_senders": [],
+      "subject_keywords": []
+    }
+  ]
+}

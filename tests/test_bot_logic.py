@@ -32,9 +32,13 @@ def _install_discord_stubs() -> dict[str, types.ModuleType | None]:
     class _Interaction:
         pass
 
+    class _Attachment:
+        pass
+
     discord_mod.Intents = _Intents  # type: ignore[attr-defined]
     discord_mod.Object = _Object  # type: ignore[attr-defined]
     discord_mod.Interaction = _Interaction  # type: ignore[attr-defined]
+    discord_mod.Attachment = _Attachment  # type: ignore[attr-defined]
 
     app_commands_mod = types.ModuleType("discord.app_commands")
     app_commands_mod.describe = lambda **kwargs: (lambda fn: fn)  # type: ignore[attr-defined]
@@ -291,6 +295,62 @@ class BotLogicTests(unittest.TestCase):
         with patch("home_archive.bot.shutil.disk_usage", side_effect=OSError("no mount")):
             asyncio.run(status_cmd(ix))
         self.assertIn("마운트 안 됨", ix.last_message)
+        self.assertIn("라이브 녹화:", ix.last_message)
+        self.assertIn("메일 릴레이:", ix.last_message)
+
+    def test_channel_commands_persist_and_validate(self) -> None:
+        add_cmd = self.bot.tree.commands["channel_add"]
+        list_cmd = self.bot.tree.commands["channels"]
+        remove_cmd = self.bot.tree.commands["channel_remove"]
+
+        bad_ix = _FakeInteraction()
+        asyncio.run(add_cmd(bad_ix, "https://evil.example/@bad"))
+        self.assertIn("YouTube", bad_ix.last_message)
+
+        add_ix = _FakeInteraction()
+        asyncio.run(add_cmd(add_ix, "https://www.youtube.com/@NewCh/videos", True, False))
+        self.assertIn("저장했습니다", add_ix.last_message)
+        self.assertTrue(self.db.is_channel_seeded("https://www.youtube.com/@NewCh"))
+
+        channels, owners = self.db.load_channels()
+        self.assertIn("https://www.youtube.com/@NewCh", channels)
+        self.assertIn("https://www.youtube.com/@NewCh", owners)
+
+        list_ix = _FakeInteraction()
+        asyncio.run(list_cmd(list_ix))
+        self.assertIn("[본인] https://www.youtube.com/@NewCh", list_ix.last_message)
+
+        rem_ix = _FakeInteraction()
+        asyncio.run(remove_cmd(rem_ix, "https://www.youtube.com/@NewCh"))
+        self.assertIn("삭제했습니다", rem_ix.last_message)
+        channels_after, _ = self.db.load_channels()
+        self.assertNotIn("https://www.youtube.com/@NewCh", channels_after)
+
+    def test_cookie_validation_and_update_command(self) -> None:
+        cookie_path = Path(self.tmpdir.name) / "cookies.txt"
+        self.bot.config = Config(**{**self.config.__dict__, "cookies_file": cookie_path})
+        self.archiver.config = self.bot.config
+        bot2 = self.bot_mod.create_bot(self.bot.config, self.db, self.archiver)
+        cmd = bot2.tree.commands["cookie_update"]
+
+        class _FakeAttachment:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+
+            async def read(self) -> bytes:
+                return self._data
+
+        bad_ix = _FakeInteraction()
+        asyncio.run(cmd(bad_ix, _FakeAttachment(b"not a cookie file")))
+        self.assertIn("갱신 거부", bad_ix.last_message)
+        self.assertFalse(cookie_path.exists())
+
+        valid_payload = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsecret\n"
+        good_ix = _FakeInteraction()
+        asyncio.run(cmd(good_ix, _FakeAttachment(valid_payload)))
+        self.assertIn("안전하게 갱신", good_ix.last_message)
+        self.assertNotIn(str(cookie_path), good_ix.last_message)
+        self.assertEqual(cookie_path.read_bytes(), valid_payload)
 
 
 if __name__ == "__main__":

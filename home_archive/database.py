@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -50,6 +51,23 @@ class ArchiveDB:
                 """CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS mail_baselines (
+                    source_name TEXT PRIMARY KEY,
+                    uidvalidity TEXT NOT NULL,
+                    seeded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS mail_state (
+                    source_name TEXT NOT NULL,
+                    uidvalidity TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(source_name, uidvalidity, uid)
                 )"""
             )
             db.execute("UPDATE videos SET status='queued' WHERE status='downloading'")
@@ -174,6 +192,21 @@ class ArchiveDB:
                 (video_id, title, channel),
             )
 
+    def mark_seeded(self, video_id: str, title: str, channel: str) -> None:
+        with self.session() as db:
+            db.execute(
+                """INSERT INTO videos(video_id,title,channel,status,error,next_retry_at)
+                VALUES(?,?,?,'seeded',NULL,NULL)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    title=excluded.title,
+                    channel=excluded.channel,
+                    status='seeded',
+                    error=NULL,
+                    next_retry_at=NULL,
+                    updated_at=CURRENT_TIMESTAMP""",
+                (video_id, title, channel),
+            )
+
     def mark_failed(
         self,
         video_id: str,
@@ -277,3 +310,119 @@ class ArchiveDB:
         with self.session() as db:
             rows = db.execute("SELECT * FROM videos ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
             return [dict(row) for row in rows]
+
+    def _load_json_list(self, key: str) -> list[str]:
+        raw = self.get_setting(key, "")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        return [str(item) for item in data if str(item).strip()] if isinstance(data, list) else []
+
+    def is_channel_seeded(self, channel_url: str) -> bool:
+        normalized = channel_url.rstrip("/")
+        return normalized in {item.rstrip("/") for item in self._load_json_list("seeded_channels")}
+
+    def mark_channel_seeded(self, channel_url: str) -> None:
+        normalized = channel_url.rstrip("/")
+        existing = [item.rstrip("/") for item in self._load_json_list("seeded_channels")]
+        if normalized not in existing:
+            existing.append(normalized)
+            self.set_setting("seeded_channels", json.dumps(existing, ensure_ascii=False))
+
+    def has_saved_channels(self) -> bool:
+        return self.has_setting("channels_json")
+
+    def load_channels(self) -> tuple[tuple[str, ...], frozenset[str]]:
+        channels = tuple(item.rstrip("/") for item in self._load_json_list("channels_json"))
+        owners = frozenset(item.rstrip("/") for item in self._load_json_list("owner_channels_json"))
+        return channels, owners
+
+    def save_channels(self, channels: tuple[str, ...], owner_channels: frozenset[str]) -> None:
+        clean_channels = [item.rstrip("/") for item in channels if item.strip()]
+        clean_owners = sorted({item.rstrip("/") for item in owner_channels if item.strip()})
+        self.set_setting("channels_json", json.dumps(clean_channels, ensure_ascii=False))
+        self.set_setting("owner_channels_json", json.dumps(clean_owners, ensure_ascii=False))
+
+    def backup_to(self, target_path: Path) -> Path:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_path.with_name(f".{target_path.name}.tmp")
+        src = self.connect()
+        dst: sqlite3.Connection | None = None
+        try:
+            dst = sqlite3.connect(tmp, timeout=30)
+            src.backup(dst)
+            dst.commit()
+        except BaseException:
+            if dst is not None:
+                dst.close()
+                dst = None
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    log.warning("Failed to remove temporary backup file: %s", tmp)
+            raise
+        finally:
+            if dst is not None:
+                dst.close()
+            src.close()
+        tmp.replace(target_path)
+        return target_path
+
+    def has_mail_baseline(self, source_name: str) -> bool:
+        with self.session() as db:
+            return db.execute("SELECT 1 FROM mail_baselines WHERE source_name=?", (source_name,)).fetchone() is not None
+
+    def get_mail_baseline(self, source_name: str) -> str | None:
+        with self.session() as db:
+            row = db.execute("SELECT uidvalidity FROM mail_baselines WHERE source_name=?", (source_name,)).fetchone()
+            return str(row["uidvalidity"]) if row is not None else None
+
+    def set_mail_baseline(self, source_name: str, uidvalidity: str) -> None:
+        with self.session() as db:
+            db.execute(
+                """INSERT INTO mail_baselines(source_name, uidvalidity)
+                VALUES(?,?)
+                ON CONFLICT(source_name) DO UPDATE SET
+                    uidvalidity=excluded.uidvalidity,
+                    seeded_at=CURRENT_TIMESTAMP""",
+                (source_name, uidvalidity),
+            )
+
+    def is_mail_seen(self, source_name: str, uidvalidity: str, uid: int) -> bool:
+        with self.session() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM mail_state WHERE source_name=? AND uidvalidity=? AND uid=?",
+                    (source_name, uidvalidity, uid),
+                ).fetchone()
+                is not None
+            )
+
+    def record_mail_uids(self, source_name: str, uidvalidity: str, uids: Iterable[int], status: str) -> None:
+        params = [(source_name, uidvalidity, int(uid), status) for uid in uids]
+        if not params:
+            return
+        with self.session() as db:
+            db.executemany(
+                """INSERT INTO mail_state(source_name, uidvalidity, uid, status)
+                VALUES(?,?,?,?)
+                ON CONFLICT(source_name, uidvalidity, uid) DO UPDATE SET
+                    status=excluded.status,
+                    updated_at=CURRENT_TIMESTAMP""",
+                params,
+            )
+
+    def mail_counts_by_source(self) -> dict[str, dict[str, int]]:
+        result: dict[str, dict[str, int]] = {}
+        with self.session() as db:
+            rows = db.execute(
+                "SELECT source_name, status, count(*) AS n FROM mail_state GROUP BY source_name, status"
+            ).fetchall()
+        for row in rows:
+            src_name = str(row["source_name"])
+            result.setdefault(src_name, {})[str(row["status"])] = int(row["n"])
+        return result
