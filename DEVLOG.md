@@ -28,6 +28,13 @@
 - `naver` (5,000건 시딩) 및 `sub_gmail` (5,734건 시딩) 기준선 등록 확인 (과거 메일 폭주 0건).
 - 신규 메일 수신 → 메인 Gmail 지정 라벨(`NAVER`, `SUB_GMAIL`) 실제 전달 및 확인 완료.
 
+### 5. 적응형 라이브 감시 개선
+- 커밋 `c2c25a8` (`feat: 적응형 라이브 감시 추가(평소 30분 / 예정 시각부터 30초 집중 확인)`)
+  - `home_archive/live.py`: `UpcomingStream`, `tick()`, `poll_upcoming_streams()` 추가. 평소에는 본인 채널 `/streams`를 30분 주기(`LIVE_POLL_INTERVAL_MINUTES=30`)로 스캔하고, `is_upcoming` 감지 시 `release_timestamp`를 등록한 뒤 예정 시각부터 해당 `video_id`만 30초 주기(`LIVE_UPCOMING_POLL_SECONDS=30`)로 집중 확인.
+  - 일정 연기 시 새 예정 시각으로 자동 갱신, 취소·종료 또는 `LIVE_UPCOMING_MAX_WAIT_MINUTES`(기본 120분) 초과 시 집중 감시 자동 정리.
+  - `home_archive/config.py`, `home_archive/bot.py`, `.env.example`, `README.md`: `LIVE_UPCOMING_LEAD_SECONDS`, `LIVE_UPCOMING_MAX_WAIT_MINUTES` 추가 및 `live_poll` 루프를 `tick()` 기반으로 전환.
+  - 테스트 검증: `python -W default -m unittest discover -s tests -v` **53개 전체 통과 (`OK`, 경고 0건)** (`test_live.py`에 30분→30초 전환 및 연기/만료 테스트 2건 추가).
+
 ---
 
 ## 2026-12-19 — 1단계 안정화 패치 및 테스트/CI 도입

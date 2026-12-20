@@ -22,9 +22,11 @@ Homedroid/Alpine용 저전력 아카이빙, 다중 소스 메일 릴레이(네�
   - `GEMINI_API_KEY` 설정 시 300자 이상 미분류 영구 실패 에러만 민감정보 마스킹 후 경량 API로 요약
 - **라이브 감지·녹화 (기본 비활성)**:
   - `ENABLE_LIVE_RECORDING=true` 시 평소에는 본인 채널(`OWNER_CHANNELS`) `/streams`를 30분마다(`LIVE_POLL_INTERVAL_MINUTES=30`) 확인하고, 스트림 예정(`is_upcoming`)이 감지되면 예정 시각부터 30초마다(`LIVE_UPCOMING_POLL_SECONDS=30`) 해당 영상을 집중 확인해 시작 즉시 별도 비동기 서브프로세스 매니저로 녹화(`--live-from-start`, 최대 `LIVE_MAX_CONCURRENT`, 종료 시 `SIGINT` → `.mp4` remux → `IRyShow/`)
+  - 예정 시각 앞당김(`LIVE_UPCOMING_LEAD_SECONDS=0`), 최대 대기(`LIVE_UPCOMING_MAX_WAIT_MINUTES=120`), 일정 연기 시 자동 재예약 및 취소/종료 시 집중 감시 자동 해제
 - **다중 소스 메일 릴레이 (기본 비활성)**:
   - `MAIL_RELAY_ENABLED=true` 및 `MAIL_RELAY_CONFIG` JSON 설정으로 네이버 메일·보조 Gmail 등 여러 계정을 메인 Gmail의 지정 라벨(`NAVER`, `SUB_GMAIL` 등)로 IMAP `APPEND` 적재
-  - 첫 실행 시 기준선 UID만 기록해 과거 메일 폭주 방지, 동일 계정 순환 전달 차단
+  - 첫 실행 시 기준선 UID만 기록해 과거 메일 폭주 방지, 이후 `UID <max+1>:*` 증분 검색 및 `(BODY.PEEK[])` 사용으로 타임아웃·읽음 변경 방지, 동일 계정 순환 전달 차단
+  - `DISCORD_TOKEN`/`DISCORD_ALLOWED_USER_IDS`가 비어 있어도 `MAIL_RELAY_ENABLED=true`면 **메일 릴레이 단독 실행 모드**로 자동 기동
 - **Discord 제어 명령 (`DISCORD_ALLOWED_USER_IDS` 전용)**:
   - `/status`, `/download` (`force`), `/channels`, `/channel_add`, `/channel_remove`, `/keywords`, `/keyword_add`, `/keyword_remove`, `/retry_failed`, `/rescan_skipped`, `/cookie_status`, `/cookie_update`
 
@@ -67,4 +69,4 @@ python -W default -m unittest discover -s tests -v
 
 ## 문서 및 후속 작업
 
-확정된 설계 방향, 실기기 검증 체크리스트, 보류 항목(Tailscale 읽기 전용 지인 공유, 10TB 증분 백업 스크립트)은 [TODO.md](TODO.md)에 정리되어 있습니다.
+확정된 설계 방향, 실기기 검증 체크리스트, 보류 항목(Tailscale 읽기 전용 지인 공유, 10TB 증분 백업 스크립트)은 [TODO.md](TODO.md)에, 진행 이력과 실기기 트러블슈팅 기록은 [DEVLOG.md](DEVLOG.md)에 정리되어 있습니다.
