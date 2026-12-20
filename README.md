@@ -1,72 +1,223 @@
 # Fold3 Home Archive
 
-Homedroid/Alpine용 저전력 아카이빙, 다중 소스 메일 릴레이(네이버/보조 Gmail → 메인 Gmail) 및 Discord 원격 상태 확인 봇입니다. 공개 포트를 열지 않고 Tailscale로 기기 간 접속을 구성하세요. 이 프로그램은 영상 공개 여부를 우회하지 않습니다. 사용 권한이 있는 콘텐츠만 보관하고, 인증 쿠키와 메일 앱 비밀번호는 제한된 접근 권한의 로컬 파일로 관리하세요.
+[![CI](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml/badge.svg)](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Homedroid%20%2F%20Alpine%20Linux-0D597F?logo=alpinelinux&logoColor=white)
+![Tests](https://img.shields.io/badge/Tests-53%20passing-brightgreen)
 
-## 기능
+**안드로이드 공기계(갤럭시 Z 폴드3 기준) + Homedroid(Alpine Linux)**에서 24시간 저전력으로 구동하는 개인 홈서버입니다.  
+YouTube VOD·라이브 아카이빙, 다중 소스 메일 릴레이(네이버·보조 Gmail → 메인 Gmail), Discord 원격 상태 점검·제어를 하나의 경량 Python 서비스로 제공합니다.
 
-- **아카이빙 & 폴더/파일명 규칙**:
-  - 실시간 라이브 및 리플레이(`is_live` / `was_live`) → `ARCHIVE_DIR/IRyShow/`
-  - 일반 영상 → `ARCHIVE_DIR/VideoRyS/`
-  - 파일명: `[채널명] {YYYY-MM-DD} {제목}.mp4` (exFAT 안전 문자 치환, 중복 판별은 SQLite `video_id` 기준)
-  - 최고화질 우선 다운로드 후 **무재인코딩 ffmpeg 스트림 복사 `.mp4` remux** (MP4 remux 불가 코덱이면 `.mkv` 폴백)
-- **초기 시딩 & 재시도**:
-  - 채널 첫 스캔 시 기존 영상은 `seeded` 상태로 기록(`SEED_EXISTING_ON_FIRST_SCAN=true`)해 과거 영상 일괄 다운로드 폭주 방지
-  - 메타데이터 조회 실패 시 영구 `skipped` 처리하지 않고 보류
-  - 지수 백오프 자동 재시도(`MAX_RETRY_COUNT`, `RETRY_BASE_MINUTES`) 및 `permanent_failed` 분리
-- **저장소 안전성 & 백업**:
-  - 드라이브 간 이동(`EXDEV`) 안전 원자적 복사(`tmp` → `fsync` → 크기 검증 → `replace`)
-  - 작업·보관 여유 공간 분리 감시(`WORK_MIN_FREE_GB`, `ARCHIVE_MIN_FREE_GB`), 마운트/센티넬 가드(`REQUIRE_MOUNT_CHECK`, `*_MOUNT_SENTINEL`), 고아 임시 파일 정리(`ORPHAN_MAX_AGE_HOURS`)
-  - 주기적 SQLite `backup()` 사본 저장(`DB_BACKUP_DIR`, `DB_BACKUP_INTERVAL_HOURS`)
-- **쿠키 & 에러 요약**:
-  - 공개 영상은 쿠키 없이 우선 시도하고, 인증/연령/멤버십 오류일 때만 `COOKIES_FILE`로 조건부 재시도 및 만료 의심 능동 알림
-  - `GEMINI_API_KEY` 설정 시 300자 이상 미분류 영구 실패 에러만 민감정보 마스킹 후 경량 API로 요약
-- **라이브 감지·녹화 (기본 비활성)**:
-  - `ENABLE_LIVE_RECORDING=true` 시 평소에는 본인 채널(`OWNER_CHANNELS`) `/streams`를 30분마다(`LIVE_POLL_INTERVAL_MINUTES=30`) 확인하고, 스트림 예정(`is_upcoming`)이 감지되면 예정 시각부터 30초마다(`LIVE_UPCOMING_POLL_SECONDS=30`) 해당 영상을 집중 확인해 시작 즉시 별도 비동기 서브프로세스 매니저로 녹화(`--live-from-start`, 최대 `LIVE_MAX_CONCURRENT`, 종료 시 `SIGINT` → `.mp4` remux → `IRyShow/`)
-  - 예정 시각 앞당김(`LIVE_UPCOMING_LEAD_SECONDS=0`), 최대 대기(`LIVE_UPCOMING_MAX_WAIT_MINUTES=120`), 일정 연기 시 자동 재예약 및 취소/종료 시 집중 감시 자동 해제
-- **다중 소스 메일 릴레이 (기본 비활성)**:
-  - `MAIL_RELAY_ENABLED=true` 및 `MAIL_RELAY_CONFIG` JSON 설정으로 네이버 메일·보조 Gmail 등 여러 계정을 메인 Gmail의 지정 라벨(`NAVER`, `SUB_GMAIL` 등)로 IMAP `APPEND` 적재
-  - 첫 실행 시 기준선 UID만 기록해 과거 메일 폭주 방지, 이후 `UID <max+1>:*` 증분 검색 및 `(BODY.PEEK[])` 사용으로 타임아웃·읽음 변경 방지, 동일 계정 순환 전달 차단
-  - `DISCORD_TOKEN`/`DISCORD_ALLOWED_USER_IDS`가 비어 있어도 `MAIL_RELAY_ENABLED=true`면 **메일 릴레이 단독 실행 모드**로 자동 기동
-- **Discord 제어 명령 (`DISCORD_ALLOWED_USER_IDS` 전용)**:
-  - `/status`, `/download` (`force`), `/channels`, `/channel_add`, `/channel_remove`, `/keywords`, `/keyword_add`, `/keyword_remove`, `/retry_failed`, `/rescan_skipped`, `/cookie_status`, `/cookie_update`
+> [!IMPORTANT]
+> **보안 및 운영 원칙**
+> - 인터넷 공개 포트를 열지 않고 **Tailscale**로만 외부 접속을 구성하세요.
+> - 이 프로그램은 영상 공개 여부를 우회하지 않습니다. 사용 권한이 있는 콘텐츠만 보관하세요.
+> - `.env`, `cookies.txt`, `mail_relay.json`, SQLite DB는 `.gitignore`에 포함되어 있으며 로컬 제한 권한(`chmod 600`)으로만 관리하세요.
 
-## 설치 및 실행
+---
 
-Alpine/Homedroid에서 패키지 관리자를 우선 사용합니다. 저장소의 패키지 이름은 Alpine 버전마다 다를 수 있습니다.
+## 아키텍처 한눈에 보기
+
+```mermaid
+flowchart LR
+    YT["YouTube<br/>/videos · /streams"] --> ARCH["Archiver & LiveManager<br/>yt-dlp + ffmpeg remux"]
+    ARCH --> WORK["SN770M (exFAT)<br/>WORK_DIR 임시 캐시"]
+    WORK -->|"EXDEV 안전 원자적 이동"| HDD["4TB HDD (exFAT)<br/>IRyShow/ · VideoRyS/"]
+
+    MAIL["Naver / Sub Gmail<br/>IMAP (BODY.PEEK)"] --> RELAY["MailRelay<br/>증분 UID 폴링"]
+    RELAY -->|"IMAP APPEND"| GMAIL["Main Gmail<br/>NAVER · SUB_GMAIL"]
+
+    DB[("SQLite DB<br/>폰 내부 Linux 저장소")] <--> ARCH
+    DB <--> RELAY
+    DB -.->|"주기적 backup()"| WORK
+
+    DC["Discord Bot<br/>슬래시 명령 · 능동 알림"] <--> ARCH
+    DC <--> RELAY
+```
+
+---
+
+## 주요 기능
+
+| 영역 | 핵심 내용 |
+| --- | --- |
+| **VOD 아카이빙** | 본인 채널(`OWNER_CHANNELS`) 전체 수집, 타 채널은 제목·설명·태그 키워드 정규화 매칭 수집. 첫 스캔 기준선 시딩(`seeded`)으로 과거 영상 일괄 다운로드 폭주 방지 |
+| **적응형 라이브 감시** | `ENABLE_LIVE_RECORDING=false` 기본 비활성. 활성화 시 평소 **30분**마다 `/streams`를 감시하고, 예정 스트림(`is_upcoming`)이 뜨면 **예정 시각부터 30초마다** 해당 영상만 집중 확인 후 시작 즉시 별도 서브프로세스로 녹화(`--live-from-start`, 연기·취소 자동 대응) |
+| **저발열 무재인코딩 Remux** | 최고화질 우선 다운로드 후 `ffmpeg -c copy` 스트림 복사로 `.mp4` remux (불가 코덱이면 `.mkv` 폴백). 실시간 트랜스코딩 없음 |
+| **저장소 안전성 & 복구** | 드라이브 간 이동(`EXDEV`) 원자적 복사(`tmp` → `fsync` → 크기 검증 → `replace`), 마운트/센티넬 가드(`.mount_ok`), 작업·보관 여유 공간 임계치 분리(`30GB` / `400GB`), 지수 백오프 재시도, 고아 임시 파일 정리, SQLite 주기적 `backup()` |
+| **다중 소스 메일 릴레이** | 네이버 메일·보조 Gmail 등 N개 계정을 메인 Gmail 지정 라벨(`NAVER`, `SUB_GMAIL` 등)로 IMAP `APPEND` 적재. 첫 실행 기준선 UID 시딩, 이후 `UID <max+1>:*` 증분 검색, 동일 계정 순환 전달 차단. **Discord 미설정 시 단독 실행 모드 자동 진입** |
+| **쿠키 & 에러 요약** | 공개 영상은 쿠키 없이 시도하고 인증 오류 시에만 `COOKIES_FILE` 조건부 재시도. `GEMINI_API_KEY` 설정 시 300자 이상 미분류 영구 실패만 민감정보 마스킹 후 경량 REST API 요약 |
+| **Discord 원격 제어** | `DISCORD_ALLOWED_USER_IDS` 허용 사용자 전용 슬래시 명령 12종 + 저장소·쿠키·영구 실패·업데이트 능동 알림 + `psutil` 기반 RAM/CPU/배터리 표시 |
+
+---
+
+## 보관 폴더 및 파일명 규칙
+
+중복 판별은 SQLite `video_id` 기준으로 유지하고, 실제 보관 파일은 Direct Play·탐색 편의성을 위해 아래 구조로 저장합니다. (exFAT 금지 문자 자동 치환, 동명 파일 충돌 시 `(2)` 접미사 부여)
+
+```text
+ARCHIVE_DIR/
+├── IRyShow/                                   # 기본 폴더명 — 실시간 라이브 · 라이브 리플레이 (is_live / was_live)
+│   └── [채널명] 2026-12-20 방송 제목.mp4
+└── VideoRyS/                                  # 기본 폴더명 — 일반 업로드 영상
+    └── [채널명] 2026-12-20 영상 제목.mp4
+```
+
+---
+
+## 빠른 시작 (Homedroid / Alpine Linux)
+
+### 1. 패키지 설치 및 가상환경 구성
+
+C 확장 패키지(`psutil`) 소스 빌드를 피하기 위해 `apk` 패키지를 우선 설치하고 `--system-site-packages`로 venv를 생성합니다.
 
 ```sh
 apk update
-apk add python3 py3-pip py3-virtualenv py3-setuptools ffmpeg yt-dlp py3-psutil
+apk add git python3 py3-pip py3-virtualenv py3-setuptools ffmpeg yt-dlp py3-psutil
+
+git clone https://github.com/dlrmsah0603-rgb/MyPersonalServer.git
+cd MyPersonalServer
+
 python3 -m venv --system-site-packages .venv
 . .venv/bin/activate
 pip install -e .
-cp .env.example .env
 ```
 
-상시 구동 시에는 자동 재시작/시그널 전달을 지원하는 래퍼 스크립트를 사용합니다.
+### 2. 환경 설정 (`.env` 및 메일 릴레이)
+
+```sh
+cp .env.example .env
+vi .env
+```
+
+- **외장 드라이브 마운트 가드** (언마운트 시 폰 내부 저장소 폭주 방지):
+  ```sh
+  touch /mnt/sn770m/.mount_ok
+  touch /mnt/archive/.mount_ok
+  ```
+- **다중 소스 메일 릴레이** 사용 시 (`MAIL_RELAY_ENABLED=true`):
+  ```sh
+  cp mail_relay.example.json mail_relay.json
+  chmod 600 mail_relay.json
+  vi mail_relay.json
+  ```
+  > 네이버·Gmail 모두 **2단계 인증 + 앱 비밀번호**와 IMAP 사용 설정이 필요합니다.  
+  > `DISCORD_TOKEN` / `DISCORD_ALLOWED_USER_IDS`를 비워 둔 채 `MAIL_RELAY_ENABLED=true`만 켜면 **메일 릴레이 단독 실행 모드**로 바로 동작합니다.
+
+### 3. 상시 실행 (자동 재시작 래퍼)
 
 ```sh
 chmod +x scripts/run-homedroid.sh
+
+# 포그라운드 실행 (초기 테스트)
 ./scripts/run-homedroid.sh
+
+# 백그라운드 상시 실행
+nohup ./scripts/run-homedroid.sh > ~/home-archive.log 2>&1 &
+tail -f ~/home-archive.log
 ```
 
-메일 릴레이를 켜는 경우 `mail_relay.example.json`을 `mail_relay.json`으로 복사해 앱 비밀번호를 채우세요(`.gitignore`에 포함됨).
+> [!TIP]
+> **권장 안드로이드 기기 설정 (갤럭시 Z 폴드3 기준)**: 배터리 보호(**최대 80% 충전 제한**), 고속 충전 끄기, 통풍이 잘 되는 곳에 거치(폴더블 기기는 펼치거나 세워 방열 확보), 안드로이드 배터리 최적화에서 **Homedroid 앱 제외(제한 없음)**.
 
-```sh
-cp mail_relay.example.json mail_relay.json
-chmod 600 mail_relay.json
+---
+
+## Discord 슬래시 명령어
+
+모든 명령은 `DISCORD_ALLOWED_USER_IDS`에 등록된 사용자만 실행할 수 있으며, 응답은 본인에게만 보이는 `ephemeral` 메시지로 전송됩니다.
+
+| 명령어 | 설명 |
+| --- | --- |
+| `/status` | 임시·보관 디스크 여유, 작업 상태별 건수, 라이브·메일 릴레이 상태, DB 백업, RAM/CPU/배터리, 쿠키·`yt-dlp` 상태 조회 |
+| `/download <url> [force]` | YouTube URL 수동 대기열 추가 및 즉시 처리 예약 (`force: true` 시 완료 영상 재다운로드) |
+| `/channels` | 모니터링 중인 채널 목록 조회 (`[본인]` / `[타채널]` 구분) |
+| `/channel_add <url> [is_owner] [seed_existing]` | 채널 동적 추가 및 SQLite 영속화 (기본 `seed_existing: true`) |
+| `/channel_remove <url>` | 채널 삭제 |
+| `/keywords` | 타 채널 필터 키워드 조회 |
+| `/keyword_add <keyword>` | 필터 키워드 추가 (정규화 중복 제거, 쉼표·빈 값 차단) |
+| `/keyword_remove <keyword>` | 필터 키워드 삭제 |
+| `/retry_failed` | `failed` / `permanent_failed` 항목 일괄 대기열 복귀 |
+| `/rescan_skipped` | 최근 `skipped` 영상을 현재 키워드로 재평가 |
+| `/cookie_status` | 쿠키 파일 수정 시각·경과일 확인 (파일 경로 미노출) |
+| `/cookie_update <file>` | Netscape `cookies.txt` 첨부 업로드로 원격 갱신 (LF 정규화, `chmod 600` 원자적 교체) |
+
+---
+
+## 주요 환경변수
+
+<details>
+<summary>전체 환경변수 목록 펼치기 (.env.example 기준)</summary>
+
+| 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `DISCORD_TOKEN` / `DISCORD_ALLOWED_USER_IDS` | — | Discord 봇 토큰 및 허용 사용자 숫자 ID(쉼표 구분) |
+| `DISCORD_GUILD_ID` / `DISCORD_ALERT_CHANNEL_ID` | — | 슬래시 명령 즉시 동기화 서버 ID / 능동 알림 채널 ID |
+| `YOUTUBE_CHANNELS` / `OWNER_CHANNELS` / `TARGET_KEYWORDS` | — | 초기 채널·본인 채널·타 채널 키워드 (쉼표 구분) |
+| `WORK_DIR` / `ARCHIVE_DIR` | `./data/work`, `./data/archive` | 임시 작업(SN770M) 및 최종 보관(4TB HDD) 경로 |
+| `DATABASE_PATH` | `~/.local/share/home-archive/archive.sqlite3` | SQLite 경로 (**exFAT이 아닌 폰 내부 Linux 경로 권장**) |
+| `DB_BACKUP_DIR` / `DB_BACKUP_INTERVAL_HOURS` | 없음 / `24` | SQLite 주기적 `backup()` 사본 저장 경로 및 주기 |
+| `REQUIRE_MOUNT_CHECK` / `*_MOUNT_SENTINEL` | `false` / 없음 | 외장 스토리지 마운트 및 센티넬 파일(`.mount_ok`) 검증 |
+| `WORK_MIN_FREE_GB` / `ARCHIVE_MIN_FREE_GB` | `30` / `400` | 작업·보관 디스크 최소 여유 공간 (4TB SMR 85~90% 상한 대응) |
+| `POLL_INTERVAL_MINUTES` / `SCAN_PLAYLIST_LIMIT` | `30` / `25` | VOD 스캔 주기 및 채널당 최근 조회 상한 |
+| `SEED_EXISTING_ON_FIRST_SCAN` | `true` | 신규 채널 첫 스캔 시 기존 영상을 `seeded`로 기록 |
+| `MAX_RETRY_COUNT` / `RETRY_BASE_MINUTES` | `3` / `30` | 지수 백오프 자동 재시도 횟수 및 기본 간격 |
+| `ORPHAN_MAX_AGE_HOURS` | `72` | 미사용 고아 `.part`/`.ytdl`/`.tmp` 자동 정리 기준 시간 |
+| `ENABLE_LIVE_RECORDING` / `LIVE_MAX_CONCURRENT` | `false` / `2` | 라이브 감시·녹화 활성화 여부 및 동시 녹화 상한 |
+| `LIVE_POLL_INTERVAL_MINUTES` / `LIVE_UPCOMING_POLL_SECONDS` | `30` / `30` | 평소 `/streams` 스캔 주기(분) / 예정 시각 이후 집중 감시 주기(초) |
+| `LIVE_UPCOMING_LEAD_SECONDS` / `LIVE_UPCOMING_MAX_WAIT_MINUTES` | `0` / `120` | 예정 시각 앞당김(초) / 대기방 최대 추적 시간(분) |
+| `COOKIES_FILE` | 없음 | 조건부 인증용 Netscape `cookies.txt` 경로 |
+| `YTDLP_UPDATE_INTERVAL_HOURS` / `YTDLP_UPDATE_CMD` | `168` / pip 기본 | 유휴 시 `yt-dlp` 업데이트 주기 및 커스텀 명령 |
+| `GEMINI_API_KEY` / `GEMINI_SUMMARY_MODEL` | 없음 / `gemini-2.5-flash-lite` | 미분류 장문 영구 실패 에러 제한적 요약용 API 설정 |
+| `MAIL_RELAY_ENABLED` / `MAIL_RELAY_CONFIG` / `MAIL_POLL_INTERVAL_MINUTES` | `false` / `./mail_relay.json` / `5` | 다중 소스 IMAP → Gmail 릴레이 설정 |
+
+</details>
+
+---
+
+## 프로젝트 구조
+
+```text
+.
+├── home_archive/
+│   ├── main.py          # 진입점 (전체 모드 / 메일 릴레이 단독 모드)
+│   ├── config.py        # 환경변수 파싱 및 기본값
+│   ├── database.py      # SQLite 상태 관리, 마이그레이션, backup(), 메일 UID 저장
+│   ├── archiver.py      # VOD 스캔·다운로드·MP4 remux·EXDEV 이동·yt-dlp 업데이트
+│   ├── live.py          # 적응형 라이브 감시(30분/30초) 및 별도 서브프로세스 녹화 매니저
+│   ├── mail_relay.py    # 다중 소스 IMAP → Gmail APPEND 릴레이
+│   ├── naming.py        # IRyShow/VideoRyS 분류, exFAT 안전 파일명, 충돌 회피
+│   ├── summarizer.py    # 민감정보 마스킹 및 제한적 Gemini REST API 에러 요약
+│   └── bot.py           # Discord 슬래시 명령, 능동 알림, 백그라운드 스케줄러
+├── scripts/
+│   └── run-homedroid.sh # Alpine ash/sh용 시그널 전달·지수 백오프 자동 재시작 래퍼
+├── tests/               # 표준 unittest 기반 53개 테스트 (pytest 호환)
+├── .github/workflows/   # GitHub Actions CI (Python 3.11/3.12, ruff, pytest)
+├── .env.example
+├── mail_relay.example.json
+├── TODO.md              # 확정 설계 및 실기기 검증 체크리스트
+└── DEVLOG.md            # 개발일지 및 실기기 트러블슈팅 기록
 ```
 
-Android에서 Homedroid 배터리 최적화를 제외하고, 충전 제한을 설정하며, 서버폰을 펼쳐 통풍되는 곳에 놓으세요. 외부 접속은 Tailscale로 제한합니다.
+---
 
-## 테스트
+## 테스트 및 CI
+
+외부 테스트 라이브러리 없이 표준 `unittest`만으로 바로 실행할 수 있습니다.
 
 ```sh
 python -W default -m unittest discover -s tests -v
 ```
 
-`pytest`와 `ruff`를 설치한 환경(`pip install -e ".[dev]"`)에서는 `ruff check .`와 `pytest -v`도 사용할 수 있습니다.
+개발 도구를 설치한 환경(`pip install -e ".[dev]"`)에서는 CI와 동일하게 실행합니다.
 
-## 문서 및 후속 작업
+```sh
+ruff check .
+pytest -v
+```
 
-확정된 설계 방향, 실기기 검증 체크리스트, 보류 항목(Tailscale 읽기 전용 지인 공유, 10TB 증분 백업 스크립트)은 [TODO.md](TODO.md)에, 진행 이력과 실기기 트러블슈팅 기록은 [DEVLOG.md](DEVLOG.md)에 정리되어 있습니다.
+---
+
+## 관련 문서
+
+- [TODO.md](TODO.md) — 확정된 설계 방향, 폴드3 실기기 검증 체크리스트, 후속 백로그(Tailscale 읽기 전용 지인 공유, 10TB 증분 백업)
+- [DEVLOG.md](DEVLOG.md) — 1·2단계 구현 이력 및 실기기 트러블슈팅 기록
