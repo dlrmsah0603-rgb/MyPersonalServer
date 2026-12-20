@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "fold3-home-archive"
 version = "0.1.0"
@@ -5,8 +9,14 @@ description = "Low-resource YouTube archiver and Discord control bot for Homedro
 requires-python = ">=3.11"
 dependencies = ["discord.py>=2.4,<3", "psutil>=6,<8", "yt-dlp>=2025.1"]
 
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
 [project.scripts]
 home-archive = "home_archive.main:main"
+
+[tool.setuptools.packages.find]
+include = ["home_archive*"]
 
 [tool.ruff]
 line-length = 100

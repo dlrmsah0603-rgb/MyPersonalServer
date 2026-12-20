@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import asyncio
+import importlib
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from home_archive.archiver import Archiver, UpdateResult
+from home_archive.config import Config
+from home_archive.database import ArchiveDB
+
+
+def _install_discord_stubs() -> dict[str, types.ModuleType | None]:
+    names = ("discord", "discord.app_commands", "discord.ext", "discord.ext.commands", "discord.ext.tasks")
+    saved = {name: sys.modules.get(name) for name in names}
+
+    discord_mod = types.ModuleType("discord")
+
+    class _Intents:
+        @staticmethod
+        def none():
+            return object()
+
+    class _Object:
+        def __init__(self, id: int) -> None:
+            self.id = id
+
+    class _Interaction:
+        pass
+
+    class _Attachment:
+        pass
+
+    discord_mod.Intents = _Intents  # type: ignore[attr-defined]
+    discord_mod.Object = _Object  # type: ignore[attr-defined]
+    discord_mod.Interaction = _Interaction  # type: ignore[attr-defined]
+    discord_mod.Attachment = _Attachment  # type: ignore[attr-defined]
+
+    app_commands_mod = types.ModuleType("discord.app_commands")
+    app_commands_mod.describe = lambda **kwargs: (lambda fn: fn)  # type: ignore[attr-defined]
+
+    ext_mod = types.ModuleType("discord.ext")
+    commands_mod = types.ModuleType("discord.ext.commands")
+
+    class _Tree:
+        def __init__(self) -> None:
+            self.commands: dict[str, object] = {}
+
+        def command(self, name: str, description: str = ""):
+            def decorator(fn):
+                self.commands[name] = fn
+                return fn
+            return decorator
+
+        def copy_global_to(self, guild):
+            pass
+
+        async def sync(self, guild=None):
+            return []
+
+    class _Bot:
+        def __init__(self, command_prefix="!", intents=None) -> None:
+            self.tree = _Tree()
+
+        async def wait_until_ready(self):
+            pass
+
+        async def close(self):
+            pass
+
+    commands_mod.Bot = _Bot  # type: ignore[attr-defined]
+
+    tasks_mod = types.ModuleType("discord.ext.tasks")
+
+    class _Loop:
+        def __init__(self, fn) -> None:
+            self.fn = fn
+            self.interval_minutes = None
+
+        def __get__(self, obj, objtype=None):
+            if obj is None:
+                return self
+            bound = _Loop(lambda: self.fn(obj))
+            bound.interval_minutes = self.interval_minutes
+            return bound
+
+        def __call__(self, *args, **kwargs):
+            return self.fn(*args, **kwargs)
+
+        def change_interval(self, minutes: int):
+            self.interval_minutes = minutes
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+        def before_loop(self, fn):
+            return fn
+
+    tasks_mod.loop = lambda **kwargs: (lambda fn: _Loop(fn))  # type: ignore[attr-defined]
+
+    discord_mod.app_commands = app_commands_mod  # type: ignore[attr-defined]
+    discord_mod.ext = ext_mod  # type: ignore[attr-defined]
+    ext_mod.commands = commands_mod  # type: ignore[attr-defined]
+    ext_mod.tasks = tasks_mod  # type: ignore[attr-defined]
+
+    sys.modules["discord"] = discord_mod
+    sys.modules["discord.app_commands"] = app_commands_mod
+    sys.modules["discord.ext"] = ext_mod
+    sys.modules["discord.ext.commands"] = commands_mod
+    sys.modules["discord.ext.tasks"] = tasks_mod
+    return saved
+
+
+def _restore_modules(saved: dict[str, types.ModuleType | None]) -> None:
+    for name, mod in saved.items():
+        if mod is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = mod
+
+
+class _FakeResponse:
+    def __init__(self) -> None:
+        self._done = False
+        self.messages: list[str] = []
+
+    def is_done(self) -> bool:
+        return self._done
+
+    async def send_message(self, content: str, ephemeral: bool = False) -> None:
+        self._done = True
+        self.messages.append(content)
+
+    async def defer(self, ephemeral: bool = False) -> None:
+        self._done = True
+
+
+class _FakeFollowup:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    async def send(self, content: str, ephemeral: bool = False) -> None:
+        self.messages.append(content)
+
+
+class _FakeInteraction:
+    def __init__(self, user_id: int = 1) -> None:
+        self.user = types.SimpleNamespace(id=user_id)
+        self.response = _FakeResponse()
+        self.followup = _FakeFollowup()
+
+    @property
+    def last_message(self) -> str:
+        if self.followup.messages:
+            return self.followup.messages[-1]
+        return self.response.messages[-1]
+
+
+class BotLogicTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved_modules = _install_discord_stubs()
+        sys.modules.pop("home_archive.bot", None)
+        self.bot_mod = importlib.import_module("home_archive.bot")
+        self.tmpdir = tempfile.TemporaryDirectory()
+        root = Path(self.tmpdir.name)
+        self.work_dir = root / "work"
+        self.archive_dir = root / "archive"
+        self.work_dir.mkdir()
+        self.archive_dir.mkdir()
+        self.db = ArchiveDB(root / "archive.sqlite3")
+        self.config = Config(
+            token="tok",
+            allowed_user_ids=frozenset({1}),
+            channels=("https://www.youtube.com/@owner",),
+            owner_channels=frozenset({"https://www.youtube.com/@owner"}),
+            keywords=("홍길동",),
+            work_dir=self.work_dir,
+            archive_dir=self.archive_dir,
+            database_path=root / "archive.sqlite3",
+            cookies_file=None,
+            poll_interval_minutes=30,
+            update_interval_hours=24,
+            min_free_gb=1,
+            work_min_free_gb=1,
+            archive_min_free_gb=1,
+        )
+        self.archiver = Archiver(self.config, self.db)
+        self.bot = self.bot_mod.create_bot(self.config, self.db, self.archiver)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+        sys.modules.pop("home_archive.bot", None)
+        _restore_modules(self._saved_modules)
+
+    def test_keyword_helpers(self) -> None:
+        vals, added = self.bot_mod.merge_keyword_add(["홍길동"], " 홍 길 동 ")
+        self.assertFalse(added)
+        self.assertEqual(vals, ["홍길동"])
+
+        with self.assertRaises(ValueError):
+            self.bot_mod.merge_keyword_add(["홍길동"], "a,b")
+        with self.assertRaises(ValueError):
+            self.bot_mod.merge_keyword_add(["홍길동"], "   ")
+
+        vals, added = self.bot_mod.merge_keyword_add(["홍길동"], "임꺽정")
+        self.assertTrue(added)
+        self.assertEqual(vals, ["홍길동", "임꺽정"])
+
+        vals, removed = self.bot_mod.merge_keyword_remove(vals, "홍길동")
+        self.assertTrue(removed)
+        self.assertEqual(vals, ["임꺽정"])
+
+    def test_maintenance_update_timestamp_handling(self) -> None:
+        async def noop_scan():
+            return 0
+
+        async def noop_queue():
+            return 0
+
+        self.archiver.scan = noop_scan  # type: ignore[method-assign]
+        self.archiver.process_queue = noop_queue  # type: ignore[method-assign]
+
+        async def return_skipped():
+            return UpdateResult("skipped", None, None, "건너뜀: 다운로드 작업 중")
+
+        self.archiver.update_ytdlp = return_skipped  # type: ignore[method-assign]
+        asyncio.run(self.bot.maintenance())
+        self.assertEqual(self.db.get_setting("last_update_epoch", ""), "")
+
+        async def return_failed():
+            return UpdateResult("failed", "1.0", None, "업데이트 실패")
+
+        self.archiver.update_ytdlp = return_failed  # type: ignore[method-assign]
+        asyncio.run(self.bot.maintenance())
+        self.assertEqual(self.db.get_setting("last_update_epoch", ""), "")
+        self.assertGreater(float(self.db.get_setting("next_update_retry_epoch", "0")), 0)
+
+        # Allow retry immediately and simulate success.
+        self.db.set_setting("next_update_retry_epoch", "0")
+
+        async def return_updated():
+            return UpdateResult("updated", "1.0", "2.0", "1.0 → 2.0")
+
+        self.archiver.update_ytdlp = return_updated  # type: ignore[method-assign]
+        asyncio.run(self.bot.maintenance())
+        self.assertGreater(float(self.db.get_setting("last_update_epoch", "0")), 0)
+        self.assertEqual(self.db.get_setting("last_update_result"), "1.0 → 2.0")
+
+    def test_download_command_validation_and_force(self) -> None:
+        cmd = self.bot.tree.commands["download"]
+        scheduled: list[object] = []
+
+        def fake_schedule(coro):
+            coro.close()
+            scheduled.append(coro)
+            return None
+
+        self.bot.schedule_task = fake_schedule
+
+        bad = _FakeInteraction()
+        asyncio.run(cmd(bad, "https://evil.example/youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertIn("YouTube", bad.last_message)
+
+        vid = "dQw4w9WgXcQ"
+        self.db.mark_completed(vid, "Done", "ch")
+        done_ix = _FakeInteraction()
+        asyncio.run(cmd(done_ix, f"https://youtu.be/{vid}"))
+        self.assertIn("이미 완료", done_ix.last_message)
+        self.assertEqual(len(scheduled), 0)
+
+        force_ix = _FakeInteraction()
+        asyncio.run(cmd(force_ix, f"https://youtu.be/{vid}", True))
+        self.assertIn("대기열에 추가", force_ix.last_message)
+        self.assertEqual(self.db.get_video(vid)["status"], "queued")
+        self.assertEqual(len(scheduled), 1)
+
+        # Failed item can be re-queued without force.
+        vid2 = "abcDEF12345"
+        self.db.mark_failed(vid2, "Failed Vid", "ch", "err", max_retries=2, base_backoff_minutes=10)
+        retry_ix = _FakeInteraction()
+        asyncio.run(cmd(retry_ix, f"https://www.youtube.com/watch?v={vid2}"))
+        self.assertIn("대기열에 추가", retry_ix.last_message)
+        self.assertEqual(self.db.get_video(vid2)["status"], "queued")
+
+    def test_status_handles_unmounted_drive(self) -> None:
+        status_cmd = self.bot.tree.commands["status"]
+        ix = _FakeInteraction()
+        with patch("home_archive.bot.shutil.disk_usage", side_effect=OSError("no mount")):
+            asyncio.run(status_cmd(ix))
+        self.assertIn("마운트 안 됨", ix.last_message)
+        self.assertIn("라이브 녹화:", ix.last_message)
+        self.assertIn("메일 릴레이:", ix.last_message)
+
+    def test_channel_commands_persist_and_validate(self) -> None:
+        add_cmd = self.bot.tree.commands["channel_add"]
+        list_cmd = self.bot.tree.commands["channels"]
+        remove_cmd = self.bot.tree.commands["channel_remove"]
+
+        bad_ix = _FakeInteraction()
+        asyncio.run(add_cmd(bad_ix, "https://evil.example/@bad"))
+        self.assertIn("YouTube", bad_ix.last_message)
+
+        add_ix = _FakeInteraction()
+        asyncio.run(add_cmd(add_ix, "https://www.youtube.com/@NewCh/videos", True, False))
+        self.assertIn("저장했습니다", add_ix.last_message)
+        self.assertTrue(self.db.is_channel_seeded("https://www.youtube.com/@NewCh"))
+
+        channels, owners = self.db.load_channels()
+        self.assertIn("https://www.youtube.com/@NewCh", channels)
+        self.assertIn("https://www.youtube.com/@NewCh", owners)
+
+        list_ix = _FakeInteraction()
+        asyncio.run(list_cmd(list_ix))
+        self.assertIn("[본인] https://www.youtube.com/@NewCh", list_ix.last_message)
+
+        rem_ix = _FakeInteraction()
+        asyncio.run(remove_cmd(rem_ix, "https://www.youtube.com/@NewCh"))
+        self.assertIn("삭제했습니다", rem_ix.last_message)
+        channels_after, _ = self.db.load_channels()
+        self.assertNotIn("https://www.youtube.com/@NewCh", channels_after)
+
+    def test_cookie_validation_and_update_command(self) -> None:
+        cookie_path = Path(self.tmpdir.name) / "cookies.txt"
+        self.bot.config = Config(**{**self.config.__dict__, "cookies_file": cookie_path})
+        self.archiver.config = self.bot.config
+        bot2 = self.bot_mod.create_bot(self.bot.config, self.db, self.archiver)
+        cmd = bot2.tree.commands["cookie_update"]
+
+        class _FakeAttachment:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+
+            async def read(self) -> bytes:
+                return self._data
+
+        bad_ix = _FakeInteraction()
+        asyncio.run(cmd(bad_ix, _FakeAttachment(b"not a cookie file")))
+        self.assertIn("갱신 거부", bad_ix.last_message)
+        self.assertFalse(cookie_path.exists())
+
+        valid_payload = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsecret\n"
+        good_ix = _FakeInteraction()
+        asyncio.run(cmd(good_ix, _FakeAttachment(valid_payload)))
+        self.assertIn("안전하게 갱신", good_ix.last_message)
+        self.assertNotIn(str(cookie_path), good_ix.last_message)
+        self.assertEqual(cookie_path.read_bytes(), valid_payload)
+
+
+if __name__ == "__main__":
+    unittest.main()
