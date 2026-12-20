@@ -91,8 +91,9 @@ def _install_discord_stubs() -> dict[str, types.ModuleType | None]:
         def __call__(self, *args, **kwargs):
             return self.fn(*args, **kwargs)
 
-        def change_interval(self, minutes: int):
+        def change_interval(self, *, minutes: int | None = None, seconds: int | None = None):
             self.interval_minutes = minutes
+            self.interval_seconds = seconds
 
         def start(self):
             pass

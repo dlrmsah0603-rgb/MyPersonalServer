@@ -165,6 +165,162 @@ class LiveManagerTests(unittest.TestCase):
         proc = asyncio.run(run_stop())
         self.assertTrue(proc.terminated or bool(proc.signals))
 
+    def test_adaptive_tick_30min_normal_and_30sec_upcoming(self) -> None:
+        self.manager.config = Config(**{
+            **self.config.__dict__,
+            "live_poll_interval_minutes": 30,
+            "live_upcoming_poll_seconds": 30,
+            "live_upcoming_lead_seconds": 0,
+            "live_upcoming_max_wait_minutes": 120,
+        })
+        base_t = 1_700_000_000.0
+        scheduled_at = base_t + 600.0  # 10 minutes after initial scan
+
+        stream_polls = 0
+        video_checks = 0
+        video_is_live = False
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            nonlocal stream_polls, video_checks
+            if "--flat-playlist" in cmd:
+                stream_polls += 1
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps({
+                        "channel": "IRyS Ch.",
+                        "entries": [
+                            {
+                                "id": "upc00000001",
+                                "title": "Scheduled Karaoke",
+                                "live_status": "is_upcoming",
+                                "release_timestamp": scheduled_at,
+                            }
+                        ],
+                    }),
+                    stderr="",
+                )
+            if "--dump-single-json" in cmd:
+                video_checks += 1
+                if video_is_live:
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=0,
+                        stdout=json.dumps({
+                            "id": "upc00000001",
+                            "title": "Scheduled Karaoke",
+                            "channel": "IRyS Ch.",
+                            "live_status": "is_live",
+                            "is_live": True,
+                        }),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps({
+                        "id": "upc00000001",
+                        "title": "Scheduled Karaoke",
+                        "channel": "IRyS Ch.",
+                        "live_status": "is_upcoming",
+                        "release_timestamp": scheduled_at,
+                    }),
+                    stderr="",
+                )
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_bytes(b"mp4-live")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        async def run_scenario() -> None:
+            nonlocal video_is_live
+
+            async def fake_spawn(cmd: list[str]):
+                async def on_comm():
+                    (self.work_dir / "live_upc00000001.mkv").write_bytes(b"mkv-live")
+                    return b"", b""
+
+                return _FakeProcess(on_comm, returncode=0)
+
+            self.manager._spawn_process = fake_spawn  # type: ignore[method-assign]
+            with (
+                patch.object(self.archiver, "_exec", side_effect=fake_exec),
+                patch(
+                    "home_archive.live.shutil.disk_usage",
+                    return_value=SimpleNamespace(free=100 * 1024**3, total=500 * 1024**3),
+                ),
+            ):
+                # T+0: initial /streams scan registers upcoming stream; not due yet.
+                self.assertEqual(await self.manager.tick(now=base_t), 0)
+                self.assertEqual(stream_polls, 1)
+                self.assertEqual(video_checks, 0)
+                self.assertIn("upc00000001", self.manager.upcoming_streams)
+                self.assertIn("예정 1건", self.manager.status_summary())
+
+                # T+300s (5m before scheduled): neither 30m scan nor 30s upcoming check fires.
+                self.assertEqual(await self.manager.tick(now=base_t + 300), 0)
+                self.assertEqual(stream_polls, 1)
+                self.assertEqual(video_checks, 0)
+
+                # T+600s (exact scheduled time): fast check fires #1, still upcoming.
+                self.assertEqual(await self.manager.tick(now=scheduled_at), 0)
+                self.assertEqual(video_checks, 1)
+
+                # T+615s (only 15s later): throttled by 30s interval.
+                self.assertEqual(await self.manager.tick(now=scheduled_at + 15), 0)
+                self.assertEqual(video_checks, 1)
+
+                # T+630s (30s later): goes live -> starts recording & clears upcoming.
+                video_is_live = True
+                self.assertEqual(await self.manager.tick(now=scheduled_at + 30), 1)
+                self.assertEqual(video_checks, 2)
+                self.assertNotIn("upc00000001", self.manager.upcoming_streams)
+
+                pending = [r.task for r in self.manager.active_recordings.values() if r.task is not None]
+                if pending:
+                    await asyncio.gather(*pending)
+
+        asyncio.run(run_scenario())
+        row = self.db.get_video("upc00000001")
+        assert row is not None
+        self.assertEqual(row["status"], "completed")
+        self.assertTrue(any("라이브 예정 감지" in msg for msg in self.alerts))
+
+    def test_upcoming_stream_reschedule_and_expiration(self) -> None:
+        base_t = 1_700_000_000.0
+        self.manager.config = Config(**{
+            **self.config.__dict__,
+            "live_upcoming_poll_seconds": 30,
+            "live_upcoming_max_wait_minutes": 60,
+        })
+        from home_archive.live import UpcomingStream
+
+        self.manager.upcoming_streams["res00000001"] = UpcomingStream(
+            video_id="res00000001",
+            channel_url="https://www.youtube.com/@owner",
+            channel_name="IRyS",
+            title="Delayed",
+            scheduled_at=base_t,
+        )
+
+        # Rescheduled +30m into the future -> updates scheduled_at and pauses fast polling.
+        def fake_reschedule(video_id: str):
+            return {"live_status": "is_upcoming", "release_timestamp": base_t + 1800}
+
+        with (
+            patch.object(self.archiver, "_fetch_video_metadata", side_effect=fake_reschedule),
+            patch(
+                "home_archive.live.shutil.disk_usage",
+                return_value=SimpleNamespace(free=100 * 1024**3, total=500 * 1024**3),
+            ),
+        ):
+            self.assertEqual(asyncio.run(self.manager.poll_upcoming_streams(now=base_t)), 0)
+            self.assertEqual(self.manager.upcoming_streams["res00000001"].scheduled_at, base_t + 1800)
+
+            # Past max_wait_minutes (60m after new scheduled_at) -> pruned automatically.
+            self.assertEqual(asyncio.run(self.manager.poll_upcoming_streams(now=base_t + 1800 + 3601)), 0)
+            self.assertNotIn("res00000001", self.manager.upcoming_streams)
+
 
 if __name__ == "__main__":
     unittest.main()

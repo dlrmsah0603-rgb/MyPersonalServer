@@ -61,7 +61,10 @@ class Config:
     ytdlp_update_cmd: str = ""
     seed_existing_on_first_scan: bool = True
     enable_live_recording: bool = False
-    live_poll_interval_minutes: int = 5
+    live_poll_interval_minutes: int = 30
+    live_upcoming_poll_seconds: int = 30
+    live_upcoming_lead_seconds: int = 0
+    live_upcoming_max_wait_minutes: int = 120
     live_max_concurrent: int = 2
     db_backup_dir: Path | None = None
     db_backup_interval_hours: int = 24
@@ -111,7 +114,10 @@ class Config:
             ytdlp_update_cmd=os.getenv("YTDLP_UPDATE_CMD", "").strip(),
             seed_existing_on_first_scan=_bool_env("SEED_EXISTING_ON_FIRST_SCAN", True),
             enable_live_recording=_bool_env("ENABLE_LIVE_RECORDING", False),
-            live_poll_interval_minutes=_int_env("LIVE_POLL_INTERVAL_MINUTES", 5, minimum=2),
+            live_poll_interval_minutes=_int_env("LIVE_POLL_INTERVAL_MINUTES", 30, minimum=2),
+            live_upcoming_poll_seconds=_int_env("LIVE_UPCOMING_POLL_SECONDS", 30, minimum=10),
+            live_upcoming_lead_seconds=_int_env("LIVE_UPCOMING_LEAD_SECONDS", 0, minimum=0),
+            live_upcoming_max_wait_minutes=_int_env("LIVE_UPCOMING_MAX_WAIT_MINUTES", 120, minimum=10),
             live_max_concurrent=min(4, _int_env("LIVE_MAX_CONCURRENT", 2, minimum=1)),
             db_backup_dir=Path(db_backup_raw).expanduser() if db_backup_raw else None,
             db_backup_interval_hours=_int_env("DB_BACKUP_INTERVAL_HOURS", 24, minimum=1),

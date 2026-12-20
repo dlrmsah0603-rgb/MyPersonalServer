@@ -157,7 +157,7 @@ class ArchiveBot(commands.Bot):
             await self.tree.sync()
         self.maintenance.start()
         if self.live_manager is not None and self.config.enable_live_recording:
-            self.live_poll.change_interval(minutes=self.config.live_poll_interval_minutes)
+            self.live_poll.change_interval(seconds=self.config.live_upcoming_poll_seconds)
             self.live_poll.start()
         if self.mail_relay is not None and self.config.mail_relay_enabled:
             self.mail_poll.change_interval(minutes=self.config.mail_poll_interval_minutes)
@@ -218,12 +218,12 @@ class ArchiveBot(commands.Bot):
     async def before_maintenance(self) -> None:
         await self.wait_until_ready()
 
-    @tasks.loop(minutes=5)
+    @tasks.loop(seconds=30)
     async def live_poll(self) -> None:
         if self.live_manager is None:
             return
         try:
-            await self.live_manager.poll_live_channels()
+            await self.live_manager.tick()
         except Exception:
             log.exception("Live polling cycle failed")
 

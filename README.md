@@ -21,7 +21,7 @@ Homedroid/Alpine용 저전력 아카이빙, 다중 소스 메일 릴레이(네�
   - 공개 영상은 쿠키 없이 우선 시도하고, 인증/연령/멤버십 오류일 때만 `COOKIES_FILE`로 조건부 재시도 및 만료 의심 능동 알림
   - `GEMINI_API_KEY` 설정 시 300자 이상 미분류 영구 실패 에러만 민감정보 마스킹 후 경량 API로 요약
 - **라이브 감지·녹화 (기본 비활성)**:
-  - `ENABLE_LIVE_RECORDING=true` 시 본인 채널(`OWNER_CHANNELS`) `/streams`를 별도 비동기 서브프로세스 매니저로 감지·녹화(`--live-from-start`, 최대 `LIVE_MAX_CONCURRENT`, 종료 시 `SIGINT` → `.mp4` remux → `IRyShow/`)
+  - `ENABLE_LIVE_RECORDING=true` 시 평소에는 본인 채널(`OWNER_CHANNELS`) `/streams`를 30분마다(`LIVE_POLL_INTERVAL_MINUTES=30`) 확인하고, 스트림 예정(`is_upcoming`)이 감지되면 예정 시각부터 30초마다(`LIVE_UPCOMING_POLL_SECONDS=30`) 해당 영상을 집중 확인해 시작 즉시 별도 비동기 서브프로세스 매니저로 녹화(`--live-from-start`, 최대 `LIVE_MAX_CONCURRENT`, 종료 시 `SIGINT` → `.mp4` remux → `IRyShow/`)
 - **다중 소스 메일 릴레이 (기본 비활성)**:
   - `MAIL_RELAY_ENABLED=true` 및 `MAIL_RELAY_CONFIG` JSON 설정으로 네이버 메일·보조 Gmail 등 여러 계정을 메인 Gmail의 지정 라벨(`NAVER`, `SUB_GMAIL` 등)로 IMAP `APPEND` 적재
   - 첫 실행 시 기준선 UID만 기록해 과거 메일 폭주 방지, 동일 계정 순환 전달 차단

@@ -8,6 +8,7 @@ import signal
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from .archiver import (
@@ -39,6 +40,28 @@ class LiveRecording:
     task: asyncio.Task[None] | None = None
 
 
+@dataclass
+class UpcomingStream:
+    video_id: str
+    channel_url: str
+    channel_name: str
+    title: str
+    scheduled_at: float
+    last_checked_at: float = 0.0
+
+
+def _format_utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _extract_scheduled_timestamp(item: dict[str, Any]) -> float | None:
+    for key in ("release_timestamp", "scheduled_start_time"):
+        value = item.get(key)
+        if isinstance(value, (int, float)) and value > 0:
+            return float(value)
+    return None
+
+
 class LiveManager:
     def __init__(
         self,
@@ -52,6 +75,8 @@ class LiveManager:
         self.archiver = archiver
         self.on_alert = on_alert
         self.active_recordings: dict[str, LiveRecording] = {}
+        self.upcoming_streams: dict[str, UpcomingStream] = {}
+        self._last_channel_scan_at: float = 0.0
         self.last_error: str | None = None
 
     async def _notify(self, message: str) -> None:
@@ -85,17 +110,13 @@ class LiveManager:
             url,
         ]
 
-    async def poll_live_channels(self) -> int:
-        if not self.config.enable_live_recording:
-            return 0
-        if not self.config.owner_channels:
-            return 0
+    async def _check_ready_for_live(self) -> bool:
         try:
             self.archiver._check_storages()
         except StorageUnavailableError as exc:
             self.last_error = str(exc)
             await self._notify(f"라이브 감지 중단(저장소 접근 불가): {exc}")
-            return 0
+            return False
 
         work_free_gb = shutil.disk_usage(self.config.work_dir).free / (1024**3)
         archive_free_gb = shutil.disk_usage(self.config.archive_dir).free / (1024**3)
@@ -107,8 +128,33 @@ class LiveManager:
             )
             self.last_error = msg
             await self._notify(msg)
+            return False
+        return True
+
+    async def tick(self, *, now: float | None = None) -> int:
+        """Adaptive scheduler: scan channels slowly, watch due upcoming streams every 30s."""
+        if not self.config.enable_live_recording:
+            return 0
+        current = time.time() if now is None else now
+        started = 0
+
+        scan_interval = self.config.live_poll_interval_minutes * 60
+        if self._last_channel_scan_at == 0.0 or (current - self._last_channel_scan_at) >= scan_interval:
+            self._last_channel_scan_at = current
+            started += await self.poll_live_channels(now=current)
+
+        started += await self.poll_upcoming_streams(now=current)
+        return started
+
+    async def poll_live_channels(self, *, now: float | None = None) -> int:
+        if not self.config.enable_live_recording:
+            return 0
+        if not self.config.owner_channels:
+            return 0
+        if not await self._check_ready_for_live():
             return 0
 
+        current = time.time() if now is None else now
         started = 0
         for channel_url in sorted(self.config.owner_channels):
             if len(self.active_recordings) >= self.config.live_max_concurrent:
@@ -134,23 +180,134 @@ class LiveManager:
                 continue
             default_channel_name = str(info.get("channel") or info.get("uploader") or channel_url)
             for item in info.get("entries") or []:
-                if len(self.active_recordings) >= self.config.live_max_concurrent:
-                    break
                 if not isinstance(item, dict) or not item.get("id"):
                     continue
-                is_live = item.get("live_status") == "is_live" or item.get("is_live") is True
-                if not is_live:
-                    continue
                 video_id = str(item["id"])
+                live_status = str(item.get("live_status") or "").strip().lower()
+                is_live = live_status == "is_live" or item.get("is_live") is True
+                is_upcoming = live_status == "is_upcoming"
+
+                if not is_live and not is_upcoming:
+                    continue
                 if video_id in self.active_recordings:
                     continue
                 existing = self.db.get_video(video_id)
                 if existing is not None and str(existing["status"]) in {"completed", "downloading"}:
                     continue
+
                 title = str(item.get("title") or video_id)
                 channel_name = str(item.get("channel") or item.get("uploader") or default_channel_name)
-                if await self.start_recording(video_id, channel_url, title, channel_name):
+
+                if is_live:
+                    if len(self.active_recordings) >= self.config.live_max_concurrent:
+                        continue
+                    self.upcoming_streams.pop(video_id, None)
+                    if await self.start_recording(video_id, channel_url, title, channel_name):
+                        started += 1
+                elif is_upcoming:
+                    scheduled_at = _extract_scheduled_timestamp(item)
+                    if scheduled_at is None:
+                        meta = await asyncio.to_thread(self.archiver._fetch_video_metadata, video_id)
+                        scheduled_at = _extract_scheduled_timestamp(meta)
+                        if meta.get("title"):
+                            title = str(meta["title"])
+                        if meta.get("channel") or meta.get("uploader"):
+                            channel_name = str(meta.get("channel") or meta.get("uploader"))
+                    if scheduled_at is None:
+                        scheduled_at = current
+
+                    prev = self.upcoming_streams.get(video_id)
+                    if prev is None:
+                        self.upcoming_streams[video_id] = UpcomingStream(
+                            video_id=video_id,
+                            channel_url=channel_url,
+                            channel_name=channel_name,
+                            title=title,
+                            scheduled_at=scheduled_at,
+                        )
+                        log.info(
+                            "Scheduled stream detected: %s (%s) at %s",
+                            title,
+                            video_id,
+                            _format_utc(scheduled_at),
+                        )
+                        await self._notify(f"라이브 예정 감지: {title} ({_format_utc(scheduled_at)})")
+                    else:
+                        prev.title = title
+                        prev.channel_name = channel_name
+                        prev.scheduled_at = scheduled_at
+        return started
+
+    async def poll_upcoming_streams(self, *, now: float | None = None) -> int:
+        if not self.config.enable_live_recording or not self.upcoming_streams:
+            return 0
+        current = time.time() if now is None else now
+        lead = self.config.live_upcoming_lead_seconds
+        poll_interval = self.config.live_upcoming_poll_seconds
+        max_wait_seconds = self.config.live_upcoming_max_wait_minutes * 60
+
+        due: list[UpcomingStream] = []
+        expired_ids: list[str] = []
+        for video_id, stream in list(self.upcoming_streams.items()):
+            if video_id in self.active_recordings:
+                expired_ids.append(video_id)
+                continue
+            if current > stream.scheduled_at + max_wait_seconds:
+                expired_ids.append(video_id)
+                continue
+            if current < stream.scheduled_at - lead:
+                continue
+            if stream.last_checked_at > 0 and (current - stream.last_checked_at) < poll_interval:
+                continue
+            due.append(stream)
+
+        for vid in expired_ids:
+            removed = self.upcoming_streams.pop(vid, None)
+            if removed is not None:
+                log.info("Removed expired/active upcoming stream: %s (%s)", removed.title, vid)
+
+        if not due:
+            return 0
+        if not await self._check_ready_for_live():
+            return 0
+
+        started = 0
+        for stream in due:
+            if len(self.active_recordings) >= self.config.live_max_concurrent:
+                break
+            stream.last_checked_at = current
+            meta = await asyncio.to_thread(self.archiver._fetch_video_metadata, stream.video_id)
+            if not meta:
+                continue
+            live_status = str(meta.get("live_status") or "").strip().lower()
+            is_live = live_status == "is_live" or meta.get("is_live") is True
+            if meta.get("title"):
+                stream.title = str(meta["title"])
+            if meta.get("channel") or meta.get("uploader"):
+                stream.channel_name = str(meta.get("channel") or meta.get("uploader"))
+
+            if is_live:
+                self.upcoming_streams.pop(stream.video_id, None)
+                if await self.start_recording(
+                    stream.video_id,
+                    stream.channel_url,
+                    stream.title,
+                    stream.channel_name,
+                ):
                     started += 1
+            elif live_status in {"was_live", "post_live", "not_live"}:
+                self.upcoming_streams.pop(stream.video_id, None)
+                log.info("Upcoming stream %s ended/changed (%s); stopped fast polling", stream.video_id, live_status)
+            else:
+                new_ts = _extract_scheduled_timestamp(meta)
+                if new_ts is not None and abs(new_ts - stream.scheduled_at) >= 60:
+                    log.info(
+                        "Upcoming stream %s rescheduled: %s -> %s",
+                        stream.video_id,
+                        _format_utc(stream.scheduled_at),
+                        _format_utc(new_ts),
+                    )
+                    stream.scheduled_at = new_ts
         return started
 
     async def start_recording(
@@ -278,7 +435,13 @@ class LiveManager:
     def status_summary(self) -> str:
         if not self.config.enable_live_recording:
             return "비활성"
+        parts: list[str] = []
         if self.active_recordings:
             titles = ", ".join(rec.title for rec in self.active_recordings.values())
-            return f"녹화 중 {len(self.active_recordings)}건 ({titles})"
-        return "대기 중 (활성)"
+            parts.append(f"녹화 중 {len(self.active_recordings)}건 ({titles})")
+        if self.upcoming_streams:
+            next_stream = min(self.upcoming_streams.values(), key=lambda s: s.scheduled_at)
+            parts.append(
+                f"예정 {len(self.upcoming_streams)}건 (다음: {next_stream.title}, {_format_utc(next_stream.scheduled_at)})"
+            )
+        return " · ".join(parts) if parts else "대기 중 (활성)"
