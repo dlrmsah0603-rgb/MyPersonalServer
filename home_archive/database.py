@@ -207,6 +207,85 @@ class ArchiveDB:
                 (video_id, title, channel),
             )
 
+    def mark_cancelled(self, video_id: str, title: str | None = None, channel: str | None = None) -> bool:
+        with self.session() as db:
+            row = db.execute("SELECT 1 FROM videos WHERE video_id=?", (video_id,)).fetchone()
+            if row is not None:
+                if title is not None and channel is not None:
+                    db.execute(
+                        """UPDATE videos
+                        SET title=?, channel=?, status='cancelled', error=NULL, next_retry_at=NULL,
+                            updated_at=CURRENT_TIMESTAMP
+                        WHERE video_id=?""",
+                        (title, channel, video_id),
+                    )
+                elif title is not None:
+                    db.execute(
+                        """UPDATE videos
+                        SET title=?, status='cancelled', error=NULL, next_retry_at=NULL,
+                            updated_at=CURRENT_TIMESTAMP
+                        WHERE video_id=?""",
+                        (title, video_id),
+                    )
+                elif channel is not None:
+                    db.execute(
+                        """UPDATE videos
+                        SET channel=?, status='cancelled', error=NULL, next_retry_at=NULL,
+                            updated_at=CURRENT_TIMESTAMP
+                        WHERE video_id=?""",
+                        (channel, video_id),
+                    )
+                else:
+                    db.execute(
+                        """UPDATE videos
+                        SET status='cancelled', error=NULL, next_retry_at=NULL,
+                            updated_at=CURRENT_TIMESTAMP
+                        WHERE video_id=?""",
+                        (video_id,),
+                    )
+                return True
+            if title is not None and channel is not None:
+                db.execute(
+                    """INSERT INTO videos(video_id,title,channel,status,error,next_retry_at)
+                    VALUES(?,?,?,'cancelled',NULL,NULL)""",
+                    (video_id, title, channel),
+                )
+                return True
+            return False
+
+    def cancel_queued(self, video_id: str | None = None) -> int:
+        with self.session() as db:
+            if video_id is not None:
+                cursor = db.execute(
+                    """UPDATE videos
+                    SET status='cancelled', error=NULL, next_retry_at=NULL, updated_at=CURRENT_TIMESTAMP
+                    WHERE video_id=? AND status IN ('queued', 'failed')""",
+                    (video_id,),
+                )
+            else:
+                cursor = db.execute(
+                    """UPDATE videos
+                    SET status='cancelled', error=NULL, next_retry_at=NULL, updated_at=CURRENT_TIMESTAMP
+                    WHERE status IN ('queued', 'failed')"""
+                )
+            return int(cursor.rowcount)
+
+    def list_queue(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self.session() as db:
+            rows = db.execute(
+                """SELECT * FROM videos
+                WHERE status IN ('downloading', 'queued')
+                   OR (status='failed' AND next_retry_at IS NOT NULL)
+                ORDER BY CASE status
+                    WHEN 'downloading' THEN 0
+                    WHEN 'queued' THEN 1
+                    ELSE 2
+                END, updated_at ASC
+                LIMIT ?""",
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def mark_failed(
         self,
         video_id: str,

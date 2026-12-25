@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable
@@ -83,6 +84,10 @@ class DownloadError(RuntimeError):
     """Raised when a media download fails."""
 
 
+class DownloadCancelledError(DownloadError):
+    """Raised when a download is cancelled by the user."""
+
+
 class CookieAuthError(DownloadError):
     """Raised when authentication is required or cookies appear expired/invalid."""
 
@@ -119,6 +124,20 @@ def extract_youtube_video_id(url: str) -> str:
     if not _VIDEO_ID_RE.fullmatch(candidate):
         raise ValueError("영상 ID를 확인할 수 없습니다.")
     return candidate
+
+
+def parse_cancel_target(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("취소할 영상의 YouTube URL, 11자리 영상 ID, 또는 'all'을 입력하세요.")
+    if cleaned.casefold() == "all":
+        return "all"
+    if _VIDEO_ID_RE.fullmatch(cleaned):
+        return cleaned
+    try:
+        return extract_youtube_video_id(cleaned)
+    except ValueError as exc:
+        raise ValueError("취소할 영상의 YouTube URL, 11자리 영상 ID, 또는 'all'을 입력하세요.") from exc
 
 
 def validate_youtube_channel_url(url: str) -> str:
@@ -319,6 +338,77 @@ class Archiver:
         self.on_alert = on_alert
         self.lock = asyncio.Lock()
         self.last_error: str | None = None
+        self._proc_lock = threading.Lock()
+        self._active_video_id: str | None = None
+        self._active_proc: subprocess.Popen[str] | None = None
+        self._cancel_requested: set[str] = set()
+
+    def _is_cancelled(self, video_id: str) -> bool:
+        with self._proc_lock:
+            return video_id in self._cancel_requested
+
+    def _raise_if_cancelled(self, video_id: str) -> None:
+        if self._is_cancelled(video_id):
+            raise DownloadCancelledError("다운로드가 취소되었습니다.")
+
+    def _cleanup_work_files(self, video_id: str) -> int:
+        if not self.config.work_dir.is_dir():
+            return 0
+        removed = 0
+        for path in self.config.work_dir.glob(f"{video_id}.*"):
+            if not path.is_file():
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                log.warning("Failed to remove work file during cancel: %s", path)
+        return removed
+
+    def cancel(self, video_id: str) -> str | None:
+        proc: subprocess.Popen[str] | None = None
+        is_active = False
+        with self._proc_lock:
+            if self._active_video_id == video_id:
+                self._cancel_requested.add(video_id)
+                proc = self._active_proc
+                is_active = True
+        if is_active:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            return "downloading"
+
+        if self.db.cancel_queued(video_id) > 0:
+            self._cleanup_work_files(video_id)
+            return "queued"
+        return None
+
+    def cancel_all(self) -> tuple[int, int]:
+        proc: subprocess.Popen[str] | None = None
+        active_count = 0
+        with self._proc_lock:
+            if self._active_video_id is not None:
+                self._cancel_requested.add(self._active_video_id)
+                proc = self._active_proc
+                active_count = 1
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+        pending_ids = [
+            str(row["video_id"])
+            for row in self.db.list_queue(limit=500)
+            if str(row["status"]) in ("queued", "failed")
+        ]
+        queued_count = self.db.cancel_queued(None)
+        for vid in pending_ids:
+            self._cleanup_work_files(vid)
+        return active_count, queued_count
 
     async def _notify(self, message: str) -> None:
         if not self.on_alert:
@@ -333,14 +423,55 @@ class Archiver:
         return [sys.executable, "-m", "yt_dlp"]
 
     def _exec(self, cmd: list[str], *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        with self._proc_lock:
+            if self._active_video_id and self._active_video_id in self._cancel_requested:
+                raise DownloadCancelledError("다운로드가 취소되었습니다.")
+
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
             encoding="utf-8",
             errors="replace",
         )
+        cancelled_before_register = False
+        with self._proc_lock:
+            if self._active_video_id and self._active_video_id in self._cancel_requested:
+                cancelled_before_register = True
+            else:
+                self._active_proc = proc
+
+        if cancelled_before_register:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            except OSError:
+                pass
+            raise DownloadCancelledError("다운로드가 취소되었습니다.")
+
+        try:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+        finally:
+            with self._proc_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+
+        with self._proc_lock:
+            if self._active_video_id and self._active_video_id in self._cancel_requested:
+                raise DownloadCancelledError("다운로드가 취소되었습니다.")
+
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
     def _extract_json(self, args: list[str], *, timeout: int = 120) -> dict:
         proc = self._exec(self._ytdlp_base_cmd() + args, timeout=timeout)
@@ -514,11 +645,17 @@ class Archiver:
                 video_id = str(row["video_id"])
                 title = str(row["title"])
                 channel = str(row["channel"])
+                fresh = self.db.get_video(video_id)
+                if fresh is None or str(fresh["status"]) == "cancelled":
+                    continue
                 self.db.mark_downloading(video_id, title, channel)
                 try:
                     target = await asyncio.to_thread(self._download, video_id)
                     self.db.mark_completed(video_id, title, channel, str(target) if target else None)
                     done += 1
+                except DownloadCancelledError:
+                    self.db.mark_cancelled(video_id, title, channel)
+                    log.info("Download cancelled for %s", video_id)
                 except CookieAuthError as exc:
                     message = str(exc)[:500]
                     status, retries, _ = self.db.mark_failed(
@@ -623,53 +760,70 @@ class Archiver:
         if existing is not None:
             return existing
 
-        metadata = self._fetch_video_metadata(video_id)
-        url = f"https://www.youtube.com/watch?v={video_id}"
-        proc = self._exec(self._ytdlp_base_cmd() + self._download_args(url))
-        if proc.returncode != 0:
-            err_text = _error_snippet(proc)
-            if is_auth_error(err_text):
-                if self.config.cookies_file and self.config.cookies_file.is_file():
-                    auth_proc = self._exec(
-                        self._ytdlp_base_cmd() + self._download_args(url, authenticated=True)
-                    )
-                    if auth_proc.returncode != 0:
-                        auth_err = _error_snippet(auth_proc)
-                        if is_auth_error(auth_err):
-                            raise CookieAuthError(auth_err)
-                        raise DownloadError(auth_err)
+        with self._proc_lock:
+            self._active_video_id = video_id
+        try:
+            self._raise_if_cancelled(video_id)
+            metadata = self._fetch_video_metadata(video_id)
+            self._raise_if_cancelled(video_id)
+            url = f"https://www.youtube.com/watch?v={video_id}"
+            proc = self._exec(self._ytdlp_base_cmd() + self._download_args(url))
+            self._raise_if_cancelled(video_id)
+            if proc.returncode != 0:
+                err_text = _error_snippet(proc)
+                if is_auth_error(err_text):
+                    if self.config.cookies_file and self.config.cookies_file.is_file():
+                        auth_proc = self._exec(
+                            self._ytdlp_base_cmd() + self._download_args(url, authenticated=True)
+                        )
+                        self._raise_if_cancelled(video_id)
+                        if auth_proc.returncode != 0:
+                            auth_err = _error_snippet(auth_proc)
+                            if is_auth_error(auth_err):
+                                raise CookieAuthError(auth_err)
+                            raise DownloadError(auth_err)
+                    else:
+                        raise CookieAuthError(f"인증 필요(쿠키 없음): {err_text[:400]}")
                 else:
-                    raise CookieAuthError(f"인증 필요(쿠키 없음): {err_text[:400]}")
-            else:
-                raise DownloadError(err_text)
+                    raise DownloadError(err_text)
 
-        candidates = [
-            p
-            for p in self.config.work_dir.glob(f"{video_id}.*")
-            if p.is_file() and p.suffix.lower() not in _IGNORED_DOWNLOAD_SUFFIXES
-        ]
-        if not candidates:
-            raise DownloadError("다운로드 완료 파일을 찾지 못했습니다")
-        source = max(candidates, key=lambda p: p.stat().st_mtime)
-        final_work_file = remux_to_mp4(source, exec_fn=self._exec)
+            candidates = [
+                p
+                for p in self.config.work_dir.glob(f"{video_id}.*")
+                if p.is_file() and p.suffix.lower() not in _IGNORED_DOWNLOAD_SUFFIXES
+            ]
+            if not candidates:
+                raise DownloadError("다운로드 완료 파일을 찾지 못했습니다")
+            source = max(candidates, key=lambda p: p.stat().st_mtime)
+            final_work_file = remux_to_mp4(source, exec_fn=self._exec)
+            self._raise_if_cancelled(video_id)
 
-        subfolder = classify_archive_subfolder(metadata)
-        channel_name = str(
-            metadata.get("channel")
-            or metadata.get("uploader")
-            or (row["channel"] if row else "")
-            or "channel"
-        )
-        title = str(metadata.get("title") or (row["title"] if row else video_id) or video_id)
-        upload_date = format_upload_date(
-            metadata.get("upload_date") if isinstance(metadata.get("upload_date"), str) else None,
-            metadata.get("timestamp") if isinstance(metadata.get("timestamp"), (int, float)) else None,
-        )
-        target_dir = self.config.archive_dir / subfolder
-        target_dir.mkdir(parents=True, exist_ok=True)
-        filename = build_archive_filename(channel_name, upload_date, title, final_work_file.suffix.lstrip("."))
-        target_path = resolve_collision_path(target_dir, filename)
-        return atomic_move_file(final_work_file, target_dir, target_name=target_path.name)
+            subfolder = classify_archive_subfolder(metadata)
+            channel_name = str(
+                metadata.get("channel")
+                or metadata.get("uploader")
+                or (row["channel"] if row else "")
+                or "channel"
+            )
+            title = str(metadata.get("title") or (row["title"] if row else video_id) or video_id)
+            upload_date = format_upload_date(
+                metadata.get("upload_date") if isinstance(metadata.get("upload_date"), str) else None,
+                metadata.get("timestamp") if isinstance(metadata.get("timestamp"), (int, float)) else None,
+            )
+            target_dir = self.config.archive_dir / subfolder
+            target_dir.mkdir(parents=True, exist_ok=True)
+            filename = build_archive_filename(channel_name, upload_date, title, final_work_file.suffix.lstrip("."))
+            target_path = resolve_collision_path(target_dir, filename)
+            self._raise_if_cancelled(video_id)
+            return atomic_move_file(final_work_file, target_dir, target_name=target_path.name)
+        except DownloadCancelledError:
+            self._cleanup_work_files(video_id)
+            raise
+        finally:
+            with self._proc_lock:
+                if self._active_video_id == video_id:
+                    self._active_video_id = None
+                self._cancel_requested.discard(video_id)
 
     def backup_database(self) -> Path | None:
         if not self.config.db_backup_dir:

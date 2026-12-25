@@ -22,6 +22,7 @@ from home_archive.archiver import (
     format_cookie_status,
     is_auth_error,
     normalize,
+    parse_cancel_target,
     remux_to_mp4,
     validate_youtube_channel_url,
 )
@@ -74,6 +75,18 @@ class HelperTests(unittest.TestCase):
             validate_youtube_channel_url("https://evil.example/@IRyS")
         with self.assertRaises(ValueError):
             validate_youtube_channel_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    def test_parse_cancel_target(self) -> None:
+        self.assertEqual(parse_cancel_target("all"), "all")
+        self.assertEqual(parse_cancel_target("  ALL "), "all")
+        self.assertEqual(parse_cancel_target("dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertEqual(
+            parse_cancel_target("https://youtu.be/dQw4w9WgXcQ?t=10"),
+            "dQw4w9WgXcQ",
+        )
+        for bad in ("", "   ", "short", "https://evil.example/watch?v=dQw4w9WgXcQ"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_cancel_target(bad)
 
     def test_remux_to_mp4_success_and_mkv_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -496,6 +509,85 @@ class ArchiverTests(unittest.TestCase):
         with patch.object(self.archiver, "_exec", side_effect=fake_exec):
             with self.assertRaises(CookieAuthError):
                 self.archiver._download("prv00000001")
+
+    def test_cancel_queued_removes_temp_files(self) -> None:
+        vid = "can00000001"
+        self.db.mark_queued(vid, "Cancel Me", "ch")
+        part_file = self.work_dir / f"{vid}.mkv.part"
+        part_file.write_bytes(b"partial")
+
+        self.assertEqual(self.archiver.cancel(vid), "queued")
+        self.assertEqual(self.db.get_video(vid)["status"], "cancelled")
+        self.assertFalse(part_file.exists())
+        self.assertIsNone(self.archiver.cancel("nonexist001"))
+
+    def test_cancel_active_download_cleans_work_and_skips_archive(self) -> None:
+        vid = "act00000010"
+        self.db.mark_queued(vid, "Active Cancel", "ch")
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            if "--dump-single-json" in cmd:
+                return _completed(cmd, stdout=json.dumps({"title": "Active Cancel", "channel": "Ch"}))
+            # Create partial work file and trigger cancel mid-download.
+            (self.work_dir / f"{vid}.mkv.part").write_bytes(b"partial")
+            (self.work_dir / f"{vid}.mkv").write_bytes(b"incomplete-final")
+            self.assertEqual(self.archiver.cancel(vid), "downloading")
+            return _completed(cmd, returncode=0)
+
+        with (
+            patch.object(self.archiver, "_exec", side_effect=fake_exec),
+            patch(
+                "home_archive.archiver.shutil.disk_usage",
+                return_value=SimpleNamespace(free=100 * 1024**3, total=500 * 1024**3),
+            ),
+        ):
+            done = asyncio.run(self.archiver.process_queue(limit=1))
+
+        self.assertEqual(done, 0)
+        self.assertEqual(self.db.get_video(vid)["status"], "cancelled")
+        self.assertIsNone(self.archiver.last_error)
+        self.assertEqual(list(self.work_dir.glob(f"{vid}.*")), [])
+        self.assertEqual(list(self.archive_dir.rglob("*")), [])
+
+    def test_cancel_second_item_during_batch_and_cancel_all(self) -> None:
+        v1 = "bat00000001"
+        v2 = "bat00000002"
+        self.db.mark_queued(v1, "First", "ch")
+        self.db.mark_queued(v2, "Second", "ch")
+        (self.work_dir / f"{v2}.part").write_bytes(b"tmp")
+
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            if "--dump-single-json" in cmd:
+                return _completed(cmd, stdout=json.dumps({"title": "First", "channel": "Ch"}))
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_bytes(b"mp4-ok")
+                return _completed(cmd, returncode=0)
+            # While v1 downloads, cancel v2 in queue.
+            self.assertEqual(self.archiver.cancel(v2), "queued")
+            (self.work_dir / f"{v1}.mkv").write_bytes(b"mkv-ok")
+            return _completed(cmd, returncode=0)
+
+        with (
+            patch.object(self.archiver, "_exec", side_effect=fake_exec),
+            patch(
+                "home_archive.archiver.shutil.disk_usage",
+                return_value=SimpleNamespace(free=100 * 1024**3, total=500 * 1024**3),
+            ),
+        ):
+            done = asyncio.run(self.archiver.process_queue(limit=2))
+
+        self.assertEqual(done, 1)
+        self.assertEqual(self.db.get_video(v1)["status"], "completed")
+        self.assertEqual(self.db.get_video(v2)["status"], "cancelled")
+        self.assertFalse((self.work_dir / f"{v2}.part").exists())
+
+        # cancel_all test
+        self.db.mark_queued("all00000001", "All 1", "ch")
+        self.db.mark_queued("all00000002", "All 2", "ch")
+        (self.work_dir / "all00000001.part").write_bytes(b"p1")
+        active_cnt, queued_cnt = self.archiver.cancel_all()
+        self.assertEqual((active_cnt, queued_cnt), (0, 2))
+        self.assertFalse((self.work_dir / "all00000001.part").exists())
 
 
 if __name__ == "__main__":

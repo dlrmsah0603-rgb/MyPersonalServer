@@ -3,7 +3,7 @@
 [![CI](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml/badge.svg)](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Homedroid%20%2F%20Alpine%20Linux-0D597F?logo=alpinelinux&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-53%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-61%20passing-brightgreen)
 
 **안드로이드 공기계(갤럭시 Z 폴드3 기준) + Homedroid(Alpine Linux)**에서 24시간 저전력으로 구동하는 개인 홈서버입니다.  
 YouTube VOD·라이브 아카이빙, 다중 소스 메일 릴레이(네이버·보조 Gmail → 메인 Gmail), Discord 원격 상태 점검·제어를 하나의 경량 Python 서비스로 제공합니다.
@@ -47,7 +47,7 @@ flowchart LR
 | **저장소 안전성 & 복구** | 드라이브 간 이동(`EXDEV`) 원자적 복사(`tmp` → `fsync` → 크기 검증 → `replace`), 마운트/센티넬 가드(`.mount_ok`), 작업·보관 여유 공간 임계치 분리(`30GB` / `400GB`), 지수 백오프 재시도, 고아 임시 파일 정리, SQLite 주기적 `backup()` |
 | **다중 소스 메일 릴레이** | 네이버 메일·보조 Gmail 등 N개 계정을 메인 Gmail 지정 라벨(`NAVER`, `SUB_GMAIL` 등)로 IMAP `APPEND` 적재. 첫 실행 기준선 UID 시딩, 이후 `UID <max+1>:*` 증분 검색, 동일 계정 순환 전달 차단. **Discord 미설정 시 단독 실행 모드 자동 진입** |
 | **쿠키 & 에러 요약** | 공개 영상은 쿠키 없이 시도하고 인증 오류 시에만 `COOKIES_FILE` 조건부 재시도. `GEMINI_API_KEY` 설정 시 300자 이상 미분류 영구 실패만 민감정보 마스킹 후 경량 REST API 요약 |
-| **Discord 원격 제어** | `DISCORD_ALLOWED_USER_IDS` 허용 사용자 전용 슬래시 명령 12종 + 저장소·쿠키·영구 실패·업데이트 능동 알림 + `psutil` 기반 RAM/CPU/배터리 표시 |
+| **Discord 원격 제어** | `DISCORD_ALLOWED_USER_IDS` 허용 사용자 전용 슬래시 명령 14종 + 저장소·쿠키·영구 실패·업데이트 능동 알림 + `psutil` 기반 RAM/CPU/배터리 표시 |
 
 ---
 
@@ -130,6 +130,8 @@ tail -f ~/home-archive.log
 | --- | --- |
 | `/status` | 임시·보관 디스크 여유, 작업 상태별 건수, 라이브·메일 릴레이 상태, DB 백업, RAM/CPU/배터리, 쿠키·`yt-dlp` 상태 조회 |
 | `/download <url> [force]` | YouTube URL 수동 대기열 추가 및 즉시 처리 예약 (`force: true` 시 완료 영상 재다운로드) |
+| `/queue` | 현재 다운로드·라이브 녹화 중이거나 대기·예정 중인 영상 목록 조회 |
+| `/cancel <target>` | YouTube URL, 11자리 영상 ID 또는 `all`로 다운로드·대기·라이브 녹화·예정 감시 취소 |
 | `/channels` | 모니터링 중인 채널 목록 조회 (`[본인]` / `[타채널]` 구분) |
 | `/channel_add <url> [is_owner] [seed_existing]` | 채널 동적 추가 및 SQLite 영속화 (기본 `seed_existing: true`) |
 | `/channel_remove <url>` | 채널 삭제 |
@@ -190,7 +192,7 @@ tail -f ~/home-archive.log
 │   └── bot.py           # Discord 슬래시 명령, 능동 알림, 백그라운드 스케줄러
 ├── scripts/
 │   └── run-homedroid.sh # Alpine ash/sh용 시그널 전달·지수 백오프 자동 재시작 래퍼
-├── tests/               # 표준 unittest 기반 53개 테스트 (pytest 호환)
+├── tests/               # 표준 unittest 기반 61개 테스트 (pytest 호환)
 ├── .github/workflows/   # GitHub Actions CI (Python 3.11/3.12, ruff, pytest)
 ├── .env.example
 ├── mail_relay.example.json

@@ -353,6 +353,77 @@ class BotLogicTests(unittest.TestCase):
         self.assertNotIn(str(cookie_path), good_ix.last_message)
         self.assertEqual(cookie_path.read_bytes(), valid_payload)
 
+    def test_queue_and_cancel_commands(self) -> None:
+        from home_archive.live import LiveManager, UpcomingStream
+
+        live_mgr = LiveManager(self.config, self.db, self.archiver)
+        live_mgr.upcoming_streams["upc00000001"] = UpcomingStream(
+            video_id="upc00000001",
+            channel_url="https://www.youtube.com/@owner",
+            channel_name="IRyS",
+            title="Scheduled Show",
+            scheduled_at=1_700_000_000.0,
+        )
+        bot = self.bot_mod.create_bot(self.config, self.db, self.archiver, live_manager=live_mgr)
+        queue_cmd = bot.tree.commands["queue"]
+        cancel_cmd = bot.tree.commands["cancel"]
+        download_cmd = bot.tree.commands["download"]
+
+        # Empty VOD queue still shows upcoming live stream
+        q_ix = _FakeInteraction()
+        asyncio.run(queue_cmd(q_ix))
+        self.assertIn("upcoming", q_ix.last_message)
+        self.assertIn("upc00000001", q_ix.last_message)
+
+        # Queued VOD shows up and can be cancelled by URL
+        self.db.mark_queued("que00000010", "Queue Video", "ch")
+        q_ix2 = _FakeInteraction()
+        asyncio.run(queue_cmd(q_ix2))
+        self.assertIn("que00000010", q_ix2.last_message)
+
+        c_ix = _FakeInteraction()
+        asyncio.run(cancel_cmd(c_ix, "https://youtu.be/que00000010"))
+        self.assertIn("대기열에서 취소", c_ix.last_message)
+        self.assertEqual(self.db.get_video("que00000010")["status"], "cancelled")
+
+        # Already cancelled video reports appropriate message
+        c_dup = _FakeInteraction()
+        asyncio.run(cancel_cmd(c_dup, "que00000010"))
+        self.assertIn("이미 취소된 영상", c_dup.last_message)
+
+        # Completed video cannot be cancelled
+        self.db.mark_completed("don00000010", "Done", "ch")
+        c_done = _FakeInteraction()
+        asyncio.run(cancel_cmd(c_done, "don00000010"))
+        self.assertIn("이미 완료된 영상", c_done.last_message)
+
+        # Invalid target rejected
+        c_bad = _FakeInteraction()
+        asyncio.run(cancel_cmd(c_bad, "not-a-valid-target"))
+        self.assertIn("all", c_bad.last_message)
+
+        # Cancel all clears queued VOD and upcoming stream
+        self.db.mark_queued("que00000020", "Queue 2", "ch")
+        c_all = _FakeInteraction()
+        asyncio.run(cancel_cmd(c_all, "all"))
+        self.assertIn("대기 취소 1건", c_all.last_message)
+        self.assertIn("예정 취소 1건", c_all.last_message)
+
+        # Cancelled video can be re-queued via /download without force
+        scheduled: list[object] = []
+
+        def fake_schedule(coro):
+            coro.close()
+            scheduled.append(coro)
+            return None
+
+        bot.schedule_task = fake_schedule
+        dl_ix = _FakeInteraction()
+        asyncio.run(download_cmd(dl_ix, "https://youtu.be/que00000010"))
+        self.assertIn("대기열에 추가", dl_ix.last_message)
+        self.assertEqual(self.db.get_video("que00000010")["status"], "queued")
+        self.assertEqual(len(scheduled), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ from .archiver import (
     collect_system_metrics,
     extract_youtube_video_id,
     normalize,
+    parse_cancel_target,
     validate_youtube_channel_url,
 )
 from .config import Config
@@ -297,7 +298,7 @@ def create_bot(
                 f"상태: 진행 {counts.get('downloading', 0)} · 대기 {counts.get('queued', 0)} · "
                 f"완료 {counts.get('completed', 0)} · 실패 {counts.get('failed', 0)} · "
                 f"영구실패 {counts.get('permanent_failed', 0)} · 건너뜀 {counts.get('skipped', 0)} · "
-                f"시딩 {counts.get('seeded', 0)}"
+                f"시딩 {counts.get('seeded', 0)} · 취소 {counts.get('cancelled', 0)}"
             ),
             f"라이브 녹화: {live_text} · 메일 릴레이: {mail_text}",
             f"DB 백업: {backup_text}",
@@ -357,6 +358,71 @@ def create_bot(
             await interaction.followup.send(f"대기열에 추가했습니다: `{video_id}` (즉시 처리 예약)", ephemeral=True)
         except Exception as exc:
             await interaction.followup.send(f"요청 실패: {exc}", ephemeral=True)
+
+    @bot.tree.command(name="queue", description="현재 다운로드 중이거나 대기 중인 영상 목록을 봅니다")
+    async def queue(interaction: discord.Interaction) -> None:
+        if not await authorized(interaction):
+            return
+        lines: list[str] = []
+        if live_manager is not None:
+            for rec in live_manager.active_recordings.values():
+                lines.append(f"[live_recording] {rec.title} (`{rec.video_id}`)")
+            for stream in sorted(live_manager.upcoming_streams.values(), key=lambda s: s.scheduled_at):
+                lines.append(f"[upcoming] {stream.title} (`{stream.video_id}`)")
+        for row in db.list_queue(limit=15):
+            lines.append(f"[{row['status']}] {row['title']} (`{row['video_id']}`)")
+        if not lines:
+            await respond(interaction, "현재 진행 중이거나 대기 중인 영상이 없습니다.")
+            return
+        await respond(interaction, "\n".join(lines))
+
+    @bot.tree.command(name="cancel", description="다운로드 중이거나 대기 중인 영상을 취소합니다")
+    @app_commands.describe(target="취소할 영상의 YouTube URL, 11자리 영상 ID, 또는 전체 취소 시 all")
+    async def cancel(interaction: discord.Interaction, target: str) -> None:
+        if not await authorized(interaction):
+            return
+        try:
+            parsed = parse_cancel_target(target)
+        except ValueError as exc:
+            await respond(interaction, str(exc))
+            return
+
+        if parsed == "all":
+            vod_active, vod_queued = archiver.cancel_all()
+            if live_manager is not None:
+                live_active, live_upcoming = await live_manager.cancel_all()
+            else:
+                live_active, live_upcoming = 0, 0
+            if (vod_active + vod_queued + live_active + live_upcoming) == 0:
+                await respond(interaction, "취소할 진행 중·대기 중인 항목이 없습니다.")
+                return
+            await respond(
+                interaction,
+                f"전체 취소 요청 완료 — 다운로드 중단 {vod_active}건 · 대기 취소 {vod_queued}건 · "
+                f"라이브 중단 {live_active}건 · 예정 취소 {live_upcoming}건",
+            )
+            return
+
+        video_id = parsed
+        live_result = await live_manager.cancel(video_id) if live_manager is not None else None
+        vod_result = archiver.cancel(video_id) if live_result is None else None
+        result = live_result or vod_result
+        if result == "downloading":
+            await respond(interaction, f"진행 중인 다운로드 중단을 요청했습니다: `{video_id}`")
+        elif result == "queued":
+            await respond(interaction, f"대기열에서 취소했습니다: `{video_id}`")
+        elif result == "live_recording":
+            await respond(interaction, f"진행 중인 라이브 녹화 중단을 요청했습니다: `{video_id}`")
+        elif result == "upcoming":
+            await respond(interaction, f"예정 라이브 감시를 취소했습니다: `{video_id}`")
+        else:
+            existing = db.get_video(video_id)
+            if existing is not None and str(existing["status"]) == "completed":
+                await respond(interaction, "이미 완료된 영상은 취소할 수 없습니다.")
+            elif existing is not None and str(existing["status"]) == "cancelled":
+                await respond(interaction, "이미 취소된 영상입니다.")
+            else:
+                await respond(interaction, "진행 중이거나 대기 중인 영상에서 해당 항목을 찾지 못했습니다.")
 
     @bot.tree.command(name="channels", description="모니터링 중인 YouTube 채널 목록을 봅니다")
     async def channels(interaction: discord.Interaction) -> None:

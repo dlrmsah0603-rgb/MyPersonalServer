@@ -114,6 +114,42 @@ class DatabaseTests(unittest.TestCase):
         restored = ArchiveDB(backup_path)
         self.assertEqual(restored.get_video("seed0000001")["status"], "seeded")
 
+    def test_cancel_helpers_and_list_queue(self) -> None:
+        db = ArchiveDB(self.db_path)
+        db.mark_downloading("act00000001", "Active", "ch")
+        db.mark_queued("que00000001", "Queued 1", "ch")
+        db.mark_queued("que00000002", "Queued 2", "ch")
+        db.mark_failed("ret00000001", "Retryable", "ch", "err", max_retries=2, base_backoff_minutes=10)
+        db.mark_completed("don00000001", "Done", "ch")
+
+        # Ordering: downloading -> queued -> retry-pending failed
+        queue = db.list_queue()
+        self.assertEqual(
+            [row["video_id"] for row in queue],
+            ["act00000001", "que00000001", "que00000002", "ret00000001"],
+        )
+
+        # Single cancel works for queued, does not touch completed
+        self.assertEqual(db.cancel_queued("que00000001"), 1)
+        self.assertEqual(db.get_video("que00000001")["status"], "cancelled")
+        self.assertEqual(db.cancel_queued("don00000001"), 0)
+
+        # Bulk cancel clears remaining queued + retry-pending failed, leaves downloading/completed
+        self.assertEqual(db.cancel_queued(None), 2)
+        self.assertEqual(db.get_video("que00000002")["status"], "cancelled")
+        self.assertEqual(db.get_video("ret00000001")["status"], "cancelled")
+        self.assertIsNone(db.get_video("ret00000001")["next_retry_at"])
+        self.assertEqual(db.get_video("act00000001")["status"], "downloading")
+
+        # requeue_failed must NOT resurrect cancelled items
+        self.assertEqual(db.requeue_failed(), 0)
+        self.assertEqual(db.get_video("ret00000001")["status"], "cancelled")
+
+        # mark_cancelled inserts new row when title & channel are provided, returns False otherwise
+        self.assertFalse(db.mark_cancelled("new00000001"))
+        self.assertTrue(db.mark_cancelled("new00000001", "New Upcoming", "ch"))
+        self.assertEqual(db.get_video("new00000001")["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -321,6 +321,109 @@ class LiveManagerTests(unittest.TestCase):
             self.assertEqual(asyncio.run(self.manager.poll_upcoming_streams(now=base_t + 1800 + 3601)), 0)
             self.assertNotIn("res00000001", self.manager.upcoming_streams)
 
+    def test_cancel_active_live_cleans_work_and_prevents_rescan(self) -> None:
+        vid = "lcn00000001"
+
+        async def run_flow() -> _FakeProcess:
+            release = asyncio.Event()
+
+            async def on_comm():
+                await release.wait()
+                (self.work_dir / f"live_{vid}.mkv.part").write_bytes(b"partial")
+                (self.work_dir / f"live_{vid}.mkv").write_bytes(b"incomplete")
+                return b"", b""
+
+            proc = _FakeProcess(on_comm, returncode=0)
+
+            async def fake_spawn(cmd: list[str]):
+                return proc
+
+            self.manager._spawn_process = fake_spawn  # type: ignore[method-assign]
+            started = await self.manager.start_recording(vid, "https://www.youtube.com/@owner", "Live Cancel", "IRyS")
+            self.assertTrue(started)
+
+            res = await self.manager.cancel(vid)
+            self.assertEqual(res, "live_recording")
+            release.set()
+            task = self.manager.active_recordings[vid].task
+            if task is not None:
+                await task
+            return proc
+
+        proc = asyncio.run(run_flow())
+        self.assertTrue(proc.terminated or bool(proc.signals))
+        self.assertEqual(self.db.get_video(vid)["status"], "cancelled")
+        self.assertEqual(list(self.work_dir.glob(f"live_{vid}.*")), [])
+        self.assertEqual(list(self.archive_dir.rglob("*")), [])
+        self.assertTrue(any("라이브 녹화 취소됨" in msg for msg in self.alerts))
+
+        # Subsequent /streams poll must NOT re-record a cancelled live stream.
+        def fake_exec(cmd: list[str], *, timeout: int | None = None):
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=json.dumps({
+                    "channel": "IRyS",
+                    "entries": [{"id": vid, "title": "Live Cancel", "live_status": "is_live"}],
+                }),
+                stderr="",
+            )
+
+        with (
+            patch.object(self.archiver, "_exec", side_effect=fake_exec),
+            patch(
+                "home_archive.live.shutil.disk_usage",
+                return_value=SimpleNamespace(free=100 * 1024**3, total=500 * 1024**3),
+            ),
+        ):
+            self.assertEqual(asyncio.run(self.manager.poll_live_channels()), 0)
+
+    def test_cancel_upcoming_and_cancel_all(self) -> None:
+        from home_archive.live import UpcomingStream
+
+        async def run_flow() -> None:
+            self.manager.upcoming_streams["upc00000011"] = UpcomingStream(
+                video_id="upc00000011",
+                channel_url="https://www.youtube.com/@owner",
+                channel_name="IRyS",
+                title="Upcoming 1",
+                scheduled_at=1_700_000_000.0,
+            )
+            self.assertEqual(await self.manager.cancel("upc00000011"), "upcoming")
+            self.assertNotIn("upc00000011", self.manager.upcoming_streams)
+            self.assertEqual(self.db.get_video("upc00000011")["status"], "cancelled")
+
+            release = asyncio.Event()
+
+            async def on_comm():
+                await release.wait()
+                return b"", b""
+
+            proc = _FakeProcess(on_comm, returncode=0)
+
+            async def fake_spawn(cmd: list[str]):
+                return proc
+
+            self.manager._spawn_process = fake_spawn  # type: ignore[method-assign]
+            await self.manager.start_recording("lcn00000022", "https://www.youtube.com/@owner", "Active", "IRyS")
+            self.manager.upcoming_streams["upc00000022"] = UpcomingStream(
+                video_id="upc00000022",
+                channel_url="https://www.youtube.com/@owner",
+                channel_name="IRyS",
+                title="Upcoming 2",
+                scheduled_at=1_700_000_500.0,
+            )
+            live_cnt, upcoming_cnt = await self.manager.cancel_all()
+            self.assertEqual((live_cnt, upcoming_cnt), (1, 1))
+            release.set()
+            task = self.manager.active_recordings["lcn00000022"].task
+            if task is not None:
+                await task
+
+        asyncio.run(run_flow())
+        self.assertEqual(self.db.get_video("lcn00000022")["status"], "cancelled")
+        self.assertEqual(self.db.get_video("upc00000022")["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

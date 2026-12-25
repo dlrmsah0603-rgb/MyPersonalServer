@@ -76,8 +76,62 @@ class LiveManager:
         self.on_alert = on_alert
         self.active_recordings: dict[str, LiveRecording] = {}
         self.upcoming_streams: dict[str, UpcomingStream] = {}
+        self._cancelled_ids: set[str] = set()
         self._last_channel_scan_at: float = 0.0
         self.last_error: str | None = None
+
+    @staticmethod
+    def _signal_process(proc: Any) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            if os.name == "posix":
+                proc.send_signal(signal.SIGINT)
+            else:
+                proc.terminate()
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+
+    def _cleanup_live_work_files(self, video_id: str) -> int:
+        if not self.config.work_dir.is_dir():
+            return 0
+        removed = 0
+        for path in self.config.work_dir.glob(f"live_{video_id}.*"):
+            if not path.is_file():
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                log.warning("Failed to remove live work file during cancel: %s", path)
+        return removed
+
+    async def cancel(self, video_id: str) -> str | None:
+        if video_id in self.active_recordings:
+            self._cancelled_ids.add(video_id)
+            self._signal_process(self.active_recordings[video_id].process)
+            return "live_recording"
+        if video_id in self.upcoming_streams:
+            stream = self.upcoming_streams.pop(video_id)
+            self.db.mark_cancelled(video_id, stream.title, stream.channel_url)
+            return "upcoming"
+        return None
+
+    async def cancel_all(self) -> tuple[int, int]:
+        live_count = 0
+        for video_id, rec in list(self.active_recordings.items()):
+            self._cancelled_ids.add(video_id)
+            self._signal_process(rec.process)
+            live_count += 1
+
+        upcoming_count = 0
+        for video_id, stream in list(self.upcoming_streams.items()):
+            self.upcoming_streams.pop(video_id, None)
+            self.db.mark_cancelled(video_id, stream.title, stream.channel_url)
+            upcoming_count += 1
+        return live_count, upcoming_count
 
     async def _notify(self, message: str) -> None:
         if not self.on_alert:
@@ -192,7 +246,7 @@ class LiveManager:
                 if video_id in self.active_recordings:
                     continue
                 existing = self.db.get_video(video_id)
-                if existing is not None and str(existing["status"]) in {"completed", "downloading"}:
+                if existing is not None and str(existing["status"]) in {"completed", "downloading", "cancelled"}:
                     continue
 
                 title = str(item.get("title") or video_id)
@@ -347,6 +401,11 @@ class LiveManager:
     async def _monitor_recording(self, rec: LiveRecording) -> None:
         try:
             _, stderr = await rec.process.communicate()
+            if rec.video_id in self._cancelled_ids:
+                await asyncio.to_thread(self._cleanup_live_work_files, rec.video_id)
+                self.db.mark_cancelled(rec.video_id, rec.title, rec.channel_url)
+                await self._notify(f"라이브 녹화 취소됨: {rec.title} (`{rec.video_id}`)")
+                return
             candidates = [
                 p
                 for p in self.config.work_dir.glob(f"live_{rec.video_id}.*")
@@ -400,6 +459,7 @@ class LiveManager:
             log.exception("Live recording monitor failed for %s", rec.video_id)
             await self._notify(f"라이브 후처리 오류: {rec.title} — {message[:180]}")
         finally:
+            self._cancelled_ids.discard(rec.video_id)
             self.active_recordings.pop(rec.video_id, None)
 
     async def stop_all(self, timeout: float = 20.0) -> None:
