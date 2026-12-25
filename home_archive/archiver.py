@@ -668,6 +668,10 @@ class Archiver:
             video_id = str(item["id"])
             if self.db.seen(video_id):
                 continue
+            live_status = str(item.get("live_status") or "").strip().lower()
+            if live_status == "is_upcoming":
+                log.info("Skipping upcoming stream during VOD scan: %s", video_id)
+                continue
             title = str(item.get("title") or video_id)
             if not is_owner:
                 try:
@@ -809,6 +813,10 @@ class Archiver:
                         await self._notify(f"쿠키 인증 오류(만료 의심): {title} — {message[:180]}")
                     except Exception as exc:
                         message = str(exc)[:500]
+                        if "this live event will begin in" in message.casefold():
+                            self.db.mark_skipped(video_id, title, channel)
+                            log.info("Deferred upcoming live event from VOD queue: %s", video_id)
+                            continue
                         status, retries, _ = self.db.mark_failed(
                             video_id,
                             title,

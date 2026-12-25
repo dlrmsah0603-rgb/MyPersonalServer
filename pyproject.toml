@@ -7,7 +7,7 @@ name = "fold3-home-archive"
 version = "0.1.0"
 description = "Low-resource YouTube archiver and Discord control bot for Homedroid/Alpine"
 requires-python = ">=3.11"
-dependencies = ["discord.py>=2.4,<3", "psutil>=6,<8", "yt-dlp>=2025.1"]
+dependencies = ["discord.py>=2.4,<3", "psutil>=6,<8", "yt-dlp>=2025.1", "yt-dlp-ejs>=0.8"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
