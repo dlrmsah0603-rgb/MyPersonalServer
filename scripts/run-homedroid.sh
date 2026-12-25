@@ -1,3 +1,4 @@
+
 #!/bin/sh
 # Homedroid/Alpine (ash/sh) wrapper script with clean signal forwarding and crash backoff.
 set -u
@@ -6,10 +7,25 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_DIR" || exit 1
 
-if ! pgrep -f "/usr/sbin/sshd" > /dev/null 2>&1; then
-    /usr/sbin/sshd
+# Start SSH daemon before home-archive.
+if ! pgrep -x sshd > /dev/null 2>&1; then
+    echo "[run-homedroid] Starting sshd..."
+
+    if ! /usr/sbin/sshd; then
+        echo "[run-homedroid] Failed to start sshd."
+        exit 1
+    fi
+
+    # Verify that sshd is running.
+    if ! pgrep -x sshd > /dev/null 2>&1; then
+        echo "[run-homedroid] sshd failed to start."
+        exit 1
+    fi
 fi
 
+echo "[run-homedroid] SSH daemon is running."
+
+# Load environment variables.
 if [ -f ".env" ]; then
     set -a
     # shellcheck disable=SC1091
@@ -17,6 +33,7 @@ if [ -f ".env" ]; then
     set +a
 fi
 
+# Activate Python virtual environment.
 if [ -f ".venv/bin/activate" ]; then
     # shellcheck disable=SC1091
     . ./.venv/bin/activate
@@ -41,6 +58,7 @@ while [ "$STOP_REQUESTED" -eq 0 ]; do
     echo "[run-homedroid] Starting home-archive..."
     home-archive &
     CHILD_PID=$!
+
     wait "$CHILD_PID"
     EXIT_CODE=$?
     CHILD_PID=""
@@ -56,7 +74,9 @@ while [ "$STOP_REQUESTED" -eq 0 ]; do
     fi
 
     echo "[run-homedroid] Exited with code $EXIT_CODE; restarting in ${BACKOFF}s..."
+
     sleep "$BACKOFF"
+
     if [ "$BACKOFF" -lt "$MAX_BACKOFF" ]; then
         BACKOFF=$((BACKOFF * 2))
         if [ "$BACKOFF" -gt "$MAX_BACKOFF" ]; then
