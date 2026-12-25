@@ -238,6 +238,13 @@ def is_auth_error(message: str) -> bool:
     return any(pattern in lowered for pattern in _AUTH_ERROR_PATTERNS)
 
 
+def should_retry_with_cookies(message: str) -> bool:
+    if is_auth_error(message):
+        return True
+    lowered = message.casefold()
+    return "requested format is not available" in lowered
+
+
 def ensure_storage_ready(
     path: Path,
     *,
@@ -835,7 +842,7 @@ class Archiver:
             "--no-warnings",
             "--newline",
             "--format",
-            "bestvideo+bestaudio/best",
+            "bv*+ba/b",
             "--merge-output-format",
             "mkv",
             "--continue",
@@ -918,7 +925,7 @@ class Archiver:
             self._raise_if_cancelled(video_id)
             if proc.returncode != 0:
                 err_text = _error_snippet(proc)
-                if is_auth_error(err_text):
+                if should_retry_with_cookies(err_text):
                     if self.config.cookies_file and self.config.cookies_file.is_file():
                         auth_proc = _run_exec(
                             self._ytdlp_base_cmd() + self._download_args(url, authenticated=True)
@@ -929,8 +936,10 @@ class Archiver:
                             if is_auth_error(auth_err):
                                 raise CookieAuthError(auth_err)
                             raise DownloadError(auth_err)
-                    else:
+                    elif is_auth_error(err_text):
                         raise CookieAuthError(f"인증 필요(쿠키 없음): {err_text[:400]}")
+                    else:
+                        raise DownloadError(err_text)
                 else:
                     raise DownloadError(err_text)
 

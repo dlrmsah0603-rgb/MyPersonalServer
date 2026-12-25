@@ -167,7 +167,7 @@ class LiveManager:
             "--no-playlist",
             "--no-warnings",
             "--format",
-            "bestvideo+bestaudio/best",
+            "bv*+ba/b",
             "--merge-output-format",
             "mkv",
             "--output",
