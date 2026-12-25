@@ -6,6 +6,10 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_DIR" || exit 1
 
+if ! pgrep -f "/usr/sbin/sshd" > /dev/null 2>&1; then
+    /usr/sbin/sshd
+fi
+
 if [ -f ".env" ]; then
     set -a
     # shellcheck disable=SC1091
