@@ -16,8 +16,10 @@ from .archiver import (
     Archiver,
     collect_system_metrics,
     extract_youtube_video_id,
+    format_media_info,
     normalize,
     parse_cancel_target,
+    probe_video_media_info,
     validate_youtube_channel_url,
 )
 from .config import Config
@@ -288,6 +290,15 @@ def create_bot(
         counts = db.counts_by_status()
         metrics = collect_system_metrics()
         recent = db.recent(4)
+        need_probe = any(
+            row["status"] == "completed"
+            and row.get("resolution") is None
+            and row.get("fps") is None
+            and row.get("file_path")
+            for row in recent
+        )
+        if need_probe:
+            await interaction.response.defer(ephemeral=True)
         live_text = live_manager.status_summary() if live_manager is not None else "비활성"
         mail_text = mail_relay.status_summary() if mail_relay is not None else "비활성"
         backup_text = db.get_setting("last_db_backup_result", "미설정" if config.db_backup_dir is None else "기록 없음")
@@ -323,6 +334,18 @@ def create_bot(
                 prog = archiver.get_progress(str(row["video_id"]))
                 if prog:
                     line += f" — {prog}"
+            elif row["status"] == "completed":
+                res = row.get("resolution")
+                fps = row.get("fps")
+                if res is None and fps is None and row.get("file_path"):
+                    target_path = Path(str(row["file_path"]))
+                    if target_path.is_file():
+                        res, fps = await asyncio.to_thread(probe_video_media_info, target_path, timeout=5)
+                        if res is not None or fps is not None:
+                            db.set_video_media_info(str(row["video_id"]), res, fps)
+                media_text = format_media_info(res, fps)
+                if media_text:
+                    line += f" — {media_text}"
             lines.append(line)
         if archiver.last_error:
             lines.append(f"최근 오류: {archiver.last_error}")

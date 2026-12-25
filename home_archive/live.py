@@ -18,6 +18,7 @@ from .archiver import (
     StorageUnavailableError,
     atomic_move_file,
     parse_progress_line,
+    probe_video_media_info,
     remux_to_mp4,
 )
 from .config import Config
@@ -495,7 +496,15 @@ class LiveManager:
                 target_dir,
                 target_name=target_path.name,
             )
-            self.db.mark_completed(rec.video_id, rec.title, rec.channel_url, str(moved))
+            resolution, fps = await asyncio.to_thread(probe_video_media_info, moved)
+            self.db.mark_completed(
+                rec.video_id,
+                rec.title,
+                rec.channel_url,
+                str(moved),
+                resolution=resolution,
+                fps=fps,
+            )
             await self._notify(f"라이브 녹화 완료: {rec.title} → IRyShow/{moved.name}")
         except Exception as exc:
             message = str(exc)[:400]

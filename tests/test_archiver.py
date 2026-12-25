@@ -605,6 +605,45 @@ class ArchiverTests(unittest.TestCase):
         self.assertEqual((active_cnt, queued_cnt), (0, 2))
         self.assertFalse((self.work_dir / "all00000001.part").exists())
 
+    def test_probe_and_format_media_info(self) -> None:
+        from home_archive.archiver import format_media_info, probe_video_media_info
+
+        media = self.archive_dir / "sample.mp4"
+        media.write_bytes(b"mp4")
+
+        def ok_1080p60(cmd, timeout=15):
+            return _completed(
+                cmd,
+                stdout='{"streams":[{"width":1920,"height":1080,"avg_frame_rate":"60/1","r_frame_rate":"60/1"}]}',
+            )
+
+        res, fps = probe_video_media_info(media, exec_fn=ok_1080p60)
+        self.assertEqual((res, fps), ("1080p", 60.0))
+        self.assertEqual(format_media_info(res, fps), "1080p/60fps")
+
+        # Vertical video uses short side and falls back to r_frame_rate when avg_frame_rate is 0/0.
+        def vertical_fallback(cmd, timeout=15):
+            return _completed(
+                cmd,
+                stdout='{"streams":[{"width":1080,"height":1920,"avg_frame_rate":"0/0","r_frame_rate":"30000/1001"}]}',
+            )
+
+        res2, fps2 = probe_video_media_info(media, exec_fn=vertical_fallback)
+        self.assertEqual((res2, fps2), ("1080p", 29.97))
+        self.assertEqual(format_media_info(res2, fps2), "1080p/29.97fps")
+
+        # Partial and empty formatting
+        self.assertEqual(format_media_info("720p", None), "720p")
+        self.assertEqual(format_media_info(None, 30.0), "30fps")
+        self.assertIsNone(format_media_info(None, None))
+
+        # Missing file or ffprobe failure
+        self.assertEqual(probe_video_media_info(self.archive_dir / "missing.mp4"), (None, None))
+        self.assertEqual(
+            probe_video_media_info(media, exec_fn=lambda cmd, timeout=15: _completed(cmd, returncode=1)),
+            (None, None),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -424,6 +424,43 @@ class BotLogicTests(unittest.TestCase):
         self.assertEqual(self.db.get_video("que00000010")["status"], "queued")
         self.assertEqual(len(scheduled), 1)
 
+    def test_status_shows_resolution_and_fps_for_completed_videos(self) -> None:
+        status_cmd = self.bot.tree.commands["status"]
+        legacy_file = self.archive_dir / "legacy.mp4"
+        legacy_file.write_bytes(b"fake")
+
+        self.db.mark_completed(
+            "cmp00000001",
+            "Cached Video",
+            "ch",
+            str(self.archive_dir / "cached.mp4"),
+            resolution="1080p",
+            fps=60.0,
+        )
+        self.db.mark_completed(
+            "cmp00000002",
+            "Legacy Video",
+            "ch",
+            str(legacy_file),
+        )
+        self.db.mark_queued("que00000099", "Queued Video", "ch")
+
+        ix = _FakeInteraction()
+        with (
+            patch("home_archive.bot.shutil.disk_usage", side_effect=OSError("no mount")),
+            patch("home_archive.bot.probe_video_media_info", return_value=("1440p", 29.97)) as probe_mock,
+        ):
+            asyncio.run(status_cmd(ix))
+
+        self.assertIn("최근: [completed] Cached Video — 1080p/60fps", ix.last_message)
+        self.assertIn("최근: [completed] Legacy Video — 1440p/29.97fps", ix.last_message)
+        self.assertIn("최근: [queued] Queued Video", ix.last_message)
+        self.assertEqual(probe_mock.call_count, 1)
+        legacy_row = self.db.get_video("cmp00000002")
+        assert legacy_row is not None
+        self.assertEqual(legacy_row["resolution"], "1440p")
+        self.assertEqual(legacy_row["fps"], 29.97)
+
 
 if __name__ == "__main__":
     unittest.main()

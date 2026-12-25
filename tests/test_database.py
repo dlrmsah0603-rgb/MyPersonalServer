@@ -44,6 +44,28 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(row["retry_count"], 0)
         self.assertIsNone(row["next_retry_at"])
         self.assertIsNone(row["file_path"])
+        self.assertIsNone(row["resolution"])
+        self.assertIsNone(row["fps"])
+
+    def test_completed_media_info_persistence(self) -> None:
+        db = ArchiveDB(self.db_path)
+        db.mark_completed("med00000001", "Full HD", "ch", "/archive/a.mp4", resolution="1080p", fps=60.0)
+        row = db.get_video("med00000001")
+        assert row is not None
+        self.assertEqual(row["resolution"], "1080p")
+        self.assertEqual(row["fps"], 60.0)
+
+        db.mark_completed("med00000002", "Legacy", "ch", "/archive/b.mp4")
+        row2 = db.get_video("med00000002")
+        assert row2 is not None
+        self.assertIsNone(row2["resolution"])
+        self.assertIsNone(row2["fps"])
+
+        db.set_video_media_info("med00000002", "1440p", 59.94)
+        row2_after = db.get_video("med00000002")
+        assert row2_after is not None
+        self.assertEqual(row2_after["resolution"], "1440p")
+        self.assertEqual(row2_after["fps"], 59.94)
 
     def test_retry_backoff_and_permanent_failed(self) -> None:
         db = ArchiveDB(self.db_path)

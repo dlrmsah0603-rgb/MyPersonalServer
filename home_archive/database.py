@@ -15,6 +15,8 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
     ("next_retry_at", "TEXT"),
     ("file_path", "TEXT"),
+    ("resolution", "TEXT"),
+    ("fps", "REAL"),
 )
 
 
@@ -43,7 +45,9 @@ class ArchiveDB:
                     error TEXT,
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     next_retry_at TEXT,
-                    file_path TEXT
+                    file_path TEXT,
+                    resolution TEXT,
+                    fps REAL
                 )"""
             )
             self._ensure_columns(db)
@@ -161,11 +165,20 @@ class ArchiveDB:
                 (video_id, title, channel),
             )
 
-    def mark_completed(self, video_id: str, title: str, channel: str, file_path: str | None = None) -> None:
+    def mark_completed(
+        self,
+        video_id: str,
+        title: str,
+        channel: str,
+        file_path: str | None = None,
+        *,
+        resolution: str | None = None,
+        fps: float | None = None,
+    ) -> None:
         with self.session() as db:
             db.execute(
-                """INSERT INTO videos(video_id,title,channel,status,error,next_retry_at,file_path)
-                VALUES(?,?,?,'completed',NULL,NULL,?)
+                """INSERT INTO videos(video_id,title,channel,status,error,next_retry_at,file_path,resolution,fps)
+                VALUES(?,?,?,'completed',NULL,NULL,?,?,?)
                 ON CONFLICT(video_id) DO UPDATE SET
                     title=excluded.title,
                     channel=excluded.channel,
@@ -173,8 +186,17 @@ class ArchiveDB:
                     error=NULL,
                     next_retry_at=NULL,
                     file_path=excluded.file_path,
+                    resolution=excluded.resolution,
+                    fps=excluded.fps,
                     updated_at=CURRENT_TIMESTAMP""",
-                (video_id, title, channel, file_path),
+                (video_id, title, channel, file_path, resolution, fps),
+            )
+
+    def set_video_media_info(self, video_id: str, resolution: str | None, fps: float | None) -> None:
+        with self.session() as db:
+            db.execute(
+                "UPDATE videos SET resolution=?, fps=? WHERE video_id=?",
+                (resolution, fps, video_id),
             )
 
     def mark_skipped(self, video_id: str, title: str, channel: str) -> None:

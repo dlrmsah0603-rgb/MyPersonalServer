@@ -233,6 +233,102 @@ def remux_to_mp4(
     return source
 
 
+def _parse_frame_rate(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text == "0/0":
+        return None
+    try:
+        if "/" in text:
+            num_s, den_s = text.split("/", 1)
+            den = float(den_s)
+            if den <= 0:
+                return None
+            value = float(num_s) / den
+        else:
+            value = float(text)
+    except (ValueError, ZeroDivisionError):
+        return None
+    if 0 < value <= 240:
+        return round(value, 2)
+    return None
+
+
+def probe_video_media_info(
+    path: Path,
+    *,
+    exec_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    timeout: int = 15,
+) -> tuple[str | None, float | None]:
+    if not path.is_file():
+        return None, None
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,r_frame_rate,avg_frame_rate",
+        "-of",
+        "json",
+        str(path),
+    ]
+    try:
+        if exec_fn is not None:
+            proc = exec_fn(cmd, timeout=timeout)
+        else:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+    except Exception as exc:
+        log.warning("ffprobe failed for %s: %s", path.name, exc)
+        return None, None
+
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None, None
+
+    try:
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") if isinstance(data, dict) else None
+        if not isinstance(streams, list) or not streams or not isinstance(streams[0], dict):
+            return None, None
+        stream = streams[0]
+    except (json.JSONDecodeError, TypeError, KeyError):
+        return None, None
+
+    resolution: str | None = None
+    width = stream.get("width")
+    height = stream.get("height")
+    if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+        resolution = f"{min(width, height)}p"
+
+    fps = _parse_frame_rate(stream.get("avg_frame_rate"))
+    if fps is None:
+        fps = _parse_frame_rate(stream.get("r_frame_rate"))
+
+    return resolution, fps
+
+
+def format_media_info(resolution: str | None, fps: float | None) -> str | None:
+    parts: list[str] = []
+    if resolution:
+        parts.append(resolution)
+    if fps is not None and fps > 0:
+        if abs(fps - round(fps)) < 0.005:
+            parts.append(f"{int(round(fps))}fps")
+        else:
+            fps_text = f"{fps:.2f}".rstrip("0").rstrip(".")
+            parts.append(f"{fps_text}fps")
+    return "/".join(parts) if parts else None
+
+
 def is_auth_error(message: str) -> bool:
     lowered = message.casefold()
     return any(pattern in lowered for pattern in _AUTH_ERROR_PATTERNS)
@@ -823,7 +919,19 @@ class Archiver:
                     self.db.mark_downloading(video_id, title, channel)
                     try:
                         target = await asyncio.to_thread(self._download, video_id)
-                        self.db.mark_completed(video_id, title, channel, str(target) if target else None)
+                        resolution, fps = (
+                            await asyncio.to_thread(probe_video_media_info, target)
+                            if target is not None
+                            else (None, None)
+                        )
+                        self.db.mark_completed(
+                            video_id,
+                            title,
+                            channel,
+                            str(target) if target else None,
+                            resolution=resolution,
+                            fps=fps,
+                        )
                         done += 1
                     except DownloadCancelledError:
                         self.db.mark_cancelled(video_id, title, channel)
