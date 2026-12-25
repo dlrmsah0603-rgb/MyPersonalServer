@@ -3,7 +3,7 @@
 [![CI](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml/badge.svg)](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Homedroid%20%2F%20Alpine%20Linux-0D597F?logo=alpinelinux&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-61%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-62%20passing-brightgreen)
 
 **안드로이드 공기계(갤럭시 Z 폴드3 기준) + Homedroid(Alpine Linux)**에서 24시간 저전력으로 구동하는 개인 홈서버입니다.  
 YouTube VOD·라이브 아카이빙, 다중 소스 메일 릴레이(네이버·보조 Gmail → 메인 Gmail), Discord 원격 상태 점검·제어를 하나의 경량 Python 서비스로 제공합니다.
@@ -192,7 +192,7 @@ tail -f ~/home-archive.log
 │   └── bot.py           # Discord 슬래시 명령, 능동 알림, 백그라운드 스케줄러
 ├── scripts/
 │   └── run-homedroid.sh # Alpine ash/sh용 시그널 전달·지수 백오프 자동 재시작 래퍼
-├── tests/               # 표준 unittest 기반 61개 테스트 (pytest 호환)
+├── tests/               # 표준 unittest 기반 62개 테스트 (pytest 호환)
 ├── .github/workflows/   # GitHub Actions CI (Python 3.11/3.12, ruff, pytest)
 ├── .env.example
 ├── mail_relay.example.json
