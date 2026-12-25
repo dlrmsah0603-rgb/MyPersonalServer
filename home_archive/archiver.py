@@ -362,6 +362,7 @@ class Archiver:
         self._active_video_id: str | None = None
         self._active_proc: subprocess.Popen[str] | None = None
         self._cancel_requested: set[str] = set()
+        self._rerun_requested = False
 
     def _is_cancelled(self, video_id: str) -> bool:
         with self._proc_lock:
@@ -642,86 +643,96 @@ class Archiver:
 
     async def process_queue(self, limit: int = 3) -> int:
         if self.lock.locked():
+            self._rerun_requested = True
             return 0
         async with self.lock:
-            try:
-                self._check_storages()
-            except StorageUnavailableError as exc:
-                message = str(exc)
-                self.last_error = message
-                log.error("Storage check failed: %s", message)
-                await self._notify(f"저장소 접근 불가: {message}")
-                return 0
-
-            rows = self.db.fetch_due_queue(limit=limit)
             done = 0
-            for row in rows:
-                work_free_gb = shutil.disk_usage(self.config.work_dir).free / (1024**3)
-                archive_free_gb = shutil.disk_usage(self.config.archive_dir).free / (1024**3)
-                if (
-                    work_free_gb < self.config.work_min_free_gb
-                    or archive_free_gb < self.config.archive_min_free_gb
-                ):
-                    message = (
-                        f"저장소 여유 공간 부족 "
-                        f"(작업 {work_free_gb:.1f}/{self.config.work_min_free_gb} GB, "
-                        f"보관 {archive_free_gb:.1f}/{self.config.archive_min_free_gb} GB)"
-                    )
-                    self.last_error = message
-                    await self._notify(message)
-                    break
-
-                video_id = str(row["video_id"])
-                title = str(row["title"])
-                channel = str(row["channel"])
-                fresh = self.db.get_video(video_id)
-                if fresh is None or str(fresh["status"]) == "cancelled":
-                    continue
-                self.db.mark_downloading(video_id, title, channel)
+            while True:
+                self._rerun_requested = False
                 try:
-                    target = await asyncio.to_thread(self._download, video_id)
-                    self.db.mark_completed(video_id, title, channel, str(target) if target else None)
-                    done += 1
-                except DownloadCancelledError:
-                    self.db.mark_cancelled(video_id, title, channel)
-                    log.info("Download cancelled for %s", video_id)
-                except CookieAuthError as exc:
-                    message = str(exc)[:500]
-                    status, retries, _ = self.db.mark_failed(
-                        video_id,
-                        title,
-                        channel,
-                        message,
-                        max_retries=self.config.max_retry_count,
-                        base_backoff_minutes=self.config.retry_base_minutes,
-                    )
-                    self.last_error = f"쿠키 인증 오류: {title} ({message[:120]})"
-                    log.warning("Auth error for %s (%s, attempt %d)", video_id, status, retries)
-                    await self._notify(f"쿠키 인증 오류(만료 의심): {title} — {message[:180]}")
-                except Exception as exc:
-                    message = str(exc)[:500]
-                    status, retries, _ = self.db.mark_failed(
-                        video_id,
-                        title,
-                        channel,
-                        message,
-                        max_retries=self.config.max_retry_count,
-                        base_backoff_minutes=self.config.retry_base_minutes,
-                    )
-                    self.last_error = f"다운로드 오류: {title} ({message[:120]})"
-                    log.exception("Download failed for %s (%s, attempt %d)", video_id, status, retries)
-                    if status == "permanent_failed":
-                        alert_msg = f"영구 실패 ({retries}회 시도): {title} — {message[:180]}"
-                        if self.config.gemini_api_key and len(message) >= 300:
-                            summary = await asyncio.to_thread(
-                                summarize_error_log,
-                                message,
-                                api_key=self.config.gemini_api_key,
-                                model=self.config.gemini_summary_model,
-                            )
-                            if summary:
-                                alert_msg += f"\n요약: {summary}"
-                        await self._notify(alert_msg)
+                    self._check_storages()
+                except StorageUnavailableError as exc:
+                    message = str(exc)
+                    self.last_error = message
+                    log.error("Storage check failed: %s", message)
+                    await self._notify(f"저장소 접근 불가: {message}")
+                    return done
+
+                rows = self.db.fetch_due_queue(limit=limit)
+                if not rows:
+                    break
+                aborted_for_space = False
+                for row in rows:
+                    work_free_gb = shutil.disk_usage(self.config.work_dir).free / (1024**3)
+                    archive_free_gb = shutil.disk_usage(self.config.archive_dir).free / (1024**3)
+                    if (
+                        work_free_gb < self.config.work_min_free_gb
+                        or archive_free_gb < self.config.archive_min_free_gb
+                    ):
+                        message = (
+                            f"저장소 여유 공간 부족 "
+                            f"(작업 {work_free_gb:.1f}/{self.config.work_min_free_gb} GB, "
+                            f"보관 {archive_free_gb:.1f}/{self.config.archive_min_free_gb} GB)"
+                        )
+                        self.last_error = message
+                        await self._notify(message)
+                        aborted_for_space = True
+                        break
+
+                    video_id = str(row["video_id"])
+                    title = str(row["title"])
+                    channel = str(row["channel"])
+                    fresh = self.db.get_video(video_id)
+                    if fresh is None or str(fresh["status"]) == "cancelled":
+                        continue
+                    self.db.mark_downloading(video_id, title, channel)
+                    try:
+                        target = await asyncio.to_thread(self._download, video_id)
+                        self.db.mark_completed(video_id, title, channel, str(target) if target else None)
+                        done += 1
+                    except DownloadCancelledError:
+                        self.db.mark_cancelled(video_id, title, channel)
+                        log.info("Download cancelled for %s", video_id)
+                    except CookieAuthError as exc:
+                        message = str(exc)[:500]
+                        status, retries, _ = self.db.mark_failed(
+                            video_id,
+                            title,
+                            channel,
+                            message,
+                            max_retries=self.config.max_retry_count,
+                            base_backoff_minutes=self.config.retry_base_minutes,
+                        )
+                        self.last_error = f"쿠키 인증 오류: {title} ({message[:120]})"
+                        log.warning("Auth error for %s (%s, attempt %d)", video_id, status, retries)
+                        await self._notify(f"쿠키 인증 오류(만료 의심): {title} — {message[:180]}")
+                    except Exception as exc:
+                        message = str(exc)[:500]
+                        status, retries, _ = self.db.mark_failed(
+                            video_id,
+                            title,
+                            channel,
+                            message,
+                            max_retries=self.config.max_retry_count,
+                            base_backoff_minutes=self.config.retry_base_minutes,
+                        )
+                        self.last_error = f"다운로드 오류: {title} ({message[:120]})"
+                        log.exception("Download failed for %s (%s, attempt %d)", video_id, status, retries)
+                        if status == "permanent_failed":
+                            alert_msg = f"영구 실패 ({retries}회 시도): {title} — {message[:180]}"
+                            if self.config.gemini_api_key and len(message) >= 300:
+                                summary = await asyncio.to_thread(
+                                    summarize_error_log,
+                                    message,
+                                    api_key=self.config.gemini_api_key,
+                                    model=self.config.gemini_summary_model,
+                                )
+                                if summary:
+                                    alert_msg += f"\n요약: {summary}"
+                            await self._notify(alert_msg)
+
+                if aborted_for_space or not self._rerun_requested:
+                    break
             return done
 
     def _download_args(self, url: str, *, authenticated: bool = False) -> list[str]:

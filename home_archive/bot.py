@@ -354,7 +354,7 @@ def create_bot(
                     return
             title = str(existing["title"]) if existing is not None else video_id
             db.mark_queued(video_id, title, "manual", reset_retries=True)
-            bot.schedule_task(archiver.process_queue(limit=1))
+            bot.schedule_task(archiver.process_queue())
             await interaction.followup.send(f"대기열에 추가했습니다: `{video_id}` (즉시 처리 예약)", ephemeral=True)
         except Exception as exc:
             await interaction.followup.send(f"요청 실패: {exc}", ephemeral=True)
