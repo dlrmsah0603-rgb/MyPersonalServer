@@ -355,20 +355,47 @@ def collect_system_metrics() -> dict[str, str]:
 def _signal_process_tree(proc: subprocess.Popen[str], *, force: bool = False) -> None:
     if proc.poll() is not None:
         return
+    sig_name = "SIGKILL" if force else "SIGTERM"
+    killed_children = 0
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        parent = psutil.Process(proc.pid)
+        children = parent.children(recursive=True)
+        for child in children:
+            try:
+                if force:
+                    child.kill()
+                else:
+                    child.terminate()
+                killed_children += 1
+            except psutil.Error:
+                pass
+    except Exception:
+        pass
+
     if os.name == "posix":
         sig = signal.SIGKILL if force else signal.SIGTERM
         try:
             os.killpg(os.getpgid(proc.pid), sig)
-            return
         except (ProcessLookupError, PermissionError, OSError):
             pass
-    try:
-        if force:
-            proc.kill()
-        else:
-            proc.terminate()
-    except OSError:
-        pass
+
+    if proc.poll() is None:
+        try:
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+
+    log.info(
+        "Sent %s to download process pid=%s (children_signaled=%d)",
+        sig_name,
+        proc.pid,
+        killed_children,
+    )
 
 
 def _error_snippet(proc: subprocess.CompletedProcess[str], limit: int = 500) -> str:
@@ -429,7 +456,7 @@ class Archiver:
         return removed
 
     @staticmethod
-    def _cancel_proc_with_escalation(proc: subprocess.Popen[str], grace_seconds: float = 5.0) -> None:
+    def _cancel_proc_with_escalation(proc: subprocess.Popen[str], grace_seconds: float = 2.0) -> None:
         if proc.poll() is not None:
             return
         _signal_process_tree(proc, force=False)
@@ -451,6 +478,7 @@ class Archiver:
                 proc = self._active_proc
                 is_active = True
         if is_active:
+            log.info("Cancel requested for active download %s (has_proc=%s)", video_id, proc is not None)
             if proc is not None:
                 self._cancel_proc_with_escalation(proc)
             return "downloading"
@@ -468,6 +496,8 @@ class Archiver:
                 self._cancel_requested.add(self._active_video_id)
                 proc = self._active_proc
                 active_count = 1
+        if active_count:
+            log.info("Cancel-all requested for active download (has_proc=%s)", proc is not None)
         if proc is not None:
             self._cancel_proc_with_escalation(proc)
 
