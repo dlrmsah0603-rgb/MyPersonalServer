@@ -317,7 +317,13 @@ def create_bot(
             f"쿠키: {archiver.cookie_status()}",
             f"yt-dlp 업데이트: {db.get_setting('last_update_result', '기록 없음')}",
         ])
-        lines.extend(f"최근: [{row['status']}] {row['title']}" for row in recent)
+        for row in recent:
+            line = f"최근: [{row['status']}] {row['title']}"
+            if row["status"] == "downloading":
+                prog = archiver.get_progress(str(row["video_id"]))
+                if prog:
+                    line += f" — {prog}"
+            lines.append(line)
         if archiver.last_error:
             lines.append(f"최근 오류: {archiver.last_error}")
         await respond(interaction, "\n".join(lines))
@@ -366,11 +372,17 @@ def create_bot(
         lines: list[str] = []
         if live_manager is not None:
             for rec in live_manager.active_recordings.values():
-                lines.append(f"[live_recording] {rec.title} (`{rec.video_id}`)")
+                elapsed = rec.progress or live_manager._format_elapsed(rec.started_at)
+                lines.append(f"[live_recording] {rec.title} (`{rec.video_id}`) — {elapsed}")
             for stream in sorted(live_manager.upcoming_streams.values(), key=lambda s: s.scheduled_at):
                 lines.append(f"[upcoming] {stream.title} (`{stream.video_id}`)")
         for row in db.list_queue(limit=15):
-            lines.append(f"[{row['status']}] {row['title']} (`{row['video_id']}`)")
+            line = f"[{row['status']}] {row['title']} (`{row['video_id']}`)"
+            if row["status"] == "downloading":
+                prog = archiver.get_progress(str(row["video_id"]))
+                if prog:
+                    line += f" — {prog}"
+            lines.append(line)
         if not lines:
             await respond(interaction, "현재 진행 중이거나 대기 중인 영상이 없습니다.")
             return

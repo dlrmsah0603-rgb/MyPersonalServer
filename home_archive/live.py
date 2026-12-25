@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import signal
 import time
@@ -16,6 +17,7 @@ from .archiver import (
     Archiver,
     StorageUnavailableError,
     atomic_move_file,
+    parse_progress_line,
     remux_to_mp4,
 )
 from .config import Config
@@ -38,6 +40,7 @@ class LiveRecording:
     started_at: float
     process: Any
     task: asyncio.Task[None] | None = None
+    progress: str = ""
 
 
 @dataclass
@@ -406,9 +409,50 @@ class LiveManager:
         await self._notify(f"라이브 녹화 시작: {title} (`{video_id}`)")
         return True
 
+    async def _read_process_with_progress(self, rec: LiveRecording) -> bytes:
+        proc = rec.process
+        stderr_stream = getattr(proc, "stderr", None)
+        stdout_stream = getattr(proc, "stdout", None)
+        if stderr_stream is None or not hasattr(stderr_stream, "read"):
+            _, stderr = await proc.communicate()
+            return stderr or b""
+
+        stderr_tail: list[bytes] = []
+
+        async def _drain_stdout() -> None:
+            if stdout_stream is None or not hasattr(stdout_stream, "read"):
+                return
+            while True:
+                chunk = await stdout_stream.read(1024)
+                if not chunk:
+                    break
+
+        async def _drain_stderr() -> None:
+            buf = ""
+            total = 0
+            while True:
+                chunk = await stderr_stream.read(512)
+                if not chunk:
+                    break
+                stderr_tail.append(chunk)
+                total += len(chunk)
+                while total > 8192 and len(stderr_tail) > 1:
+                    total -= len(stderr_tail.pop(0))
+                buf += chunk.decode("utf-8", errors="replace")
+                parts = re.split(r"[\r\n]+", buf)
+                buf = parts[-1]
+                for line in parts[:-1]:
+                    parsed = parse_progress_line(line)
+                    if parsed is not None:
+                        rec.progress = parsed
+
+        await asyncio.gather(_drain_stdout(), _drain_stderr())
+        await proc.wait()
+        return b"".join(stderr_tail)
+
     async def _monitor_recording(self, rec: LiveRecording) -> None:
         try:
-            _, stderr = await rec.process.communicate()
+            stderr = await self._read_process_with_progress(rec)
             if rec.video_id in self._cancelled_ids:
                 await asyncio.to_thread(self._cleanup_live_work_files, rec.video_id)
                 self.db.mark_cancelled(rec.video_id, rec.title, rec.channel_url)
@@ -500,13 +544,23 @@ class LiveManager:
             if pending:
                 await asyncio.wait(pending, timeout=5.0)
 
+    @staticmethod
+    def _format_elapsed(started_at: float) -> str:
+        secs = max(0, int(time.time() - started_at))
+        hours, rem = divmod(secs, 3600)
+        mins, secs = divmod(rem, 60)
+        return f"{hours:02d}:{mins:02d}:{secs:02d}"
+
     def status_summary(self) -> str:
         if not self.config.enable_live_recording:
             return "비활성"
         parts: list[str] = []
         if self.active_recordings:
-            titles = ", ".join(rec.title for rec in self.active_recordings.values())
-            parts.append(f"녹화 중 {len(self.active_recordings)}건 ({titles})")
+            items = []
+            for rec in self.active_recordings.values():
+                elapsed = rec.progress or self._format_elapsed(rec.started_at)
+                items.append(f"{rec.title} ({elapsed})")
+            parts.append(f"녹화 중 {len(self.active_recordings)}건 ({', '.join(items)})")
         if self.upcoming_streams:
             next_stream = min(self.upcoming_streams.values(), key=lambda s: s.scheduled_at)
             parts.append(

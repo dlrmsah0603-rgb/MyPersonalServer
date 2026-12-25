@@ -23,6 +23,7 @@ from home_archive.archiver import (
     is_auth_error,
     normalize,
     parse_cancel_target,
+    parse_progress_line,
     remux_to_mp4,
     validate_youtube_channel_url,
 )
@@ -87,6 +88,21 @@ class HelperTests(unittest.TestCase):
         for bad in ("", "   ", "short", "https://evil.example/watch?v=dQw4w9WgXcQ"):
             with self.assertRaises(ValueError, msg=bad):
                 parse_cancel_target(bad)
+
+    def test_parse_progress_line(self) -> None:
+        self.assertEqual(
+            parse_progress_line("[download]  45.2% of ~1.23GiB at  4.56MiB/s ETA 02:34"),
+            "45.2% · 4.56MiB/s · ETA 02:34",
+        )
+        self.assertEqual(
+            parse_progress_line("[download] 100% of 50.00MiB at Unknown ETA Unknown"),
+            "100%",
+        )
+        self.assertEqual(
+            parse_progress_line("frame=1200 fps=30 q=-1.0 size=12345kB time=00:12:34.56 bitrate=1234.5kbits/s"),
+            "00:12:34",
+        )
+        self.assertIsNone(parse_progress_line("[youtube] Extracting URL"))
 
     def test_remux_to_mp4_success_and_mkv_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

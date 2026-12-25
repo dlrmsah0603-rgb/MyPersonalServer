@@ -75,6 +75,29 @@ _IGNORED_DOWNLOAD_SUFFIXES = frozenset({
 _TEMP_ARCHIVE_SUFFIXES = frozenset({".part", ".ytdl", ".tmp"})
 _ORPHAN_SUFFIXES = frozenset({".part", ".ytdl", ".tmp"})
 _COPY_CHUNK_BYTES = 1024 * 1024
+_YTDLP_PROGRESS_RE = re.compile(
+    r"\[download\]\s+(\d{1,3}(?:\.\d+)?%)(?:\s+of\s+[^\s]+)?(?:\s+at\s+([^\s]+))?(?:\s+ETA\s+([^\s]+))?"
+)
+_FFMPEG_TIME_RE = re.compile(r"\btime=(\d{1,3}:\d{2}:\d{2})(?:\.\d+)?")
+_STREAM_TAIL_CHARS = 8192
+
+
+def parse_progress_line(line: str) -> str | None:
+    yt_match = _YTDLP_PROGRESS_RE.search(line)
+    if yt_match:
+        pct, speed, eta = yt_match.group(1), yt_match.group(2), yt_match.group(3)
+        parts = [pct]
+        if speed and speed.lower() != "unknown":
+            parts.append(speed)
+        if eta and eta.lower() != "unknown":
+            parts.append(f"ETA {eta}")
+        return " · ".join(parts)
+
+    ff_match = _FFMPEG_TIME_RE.search(line)
+    if ff_match:
+        return ff_match.group(1)
+
+    return None
 
 
 class StorageUnavailableError(RuntimeError):
@@ -363,6 +386,18 @@ class Archiver:
         self._active_proc: subprocess.Popen[str] | None = None
         self._cancel_requested: set[str] = set()
         self._rerun_requested = False
+        self._progress: dict[str, str] = {}
+
+    def get_progress(self, video_id: str) -> str | None:
+        with self._proc_lock:
+            return self._progress.get(video_id)
+
+    def _set_progress(self, video_id: str, value: str | None) -> None:
+        with self._proc_lock:
+            if value:
+                self._progress[video_id] = value
+            else:
+                self._progress.pop(video_id, None)
 
     def _is_cancelled(self, video_id: str) -> bool:
         with self._proc_lock:
@@ -451,7 +486,13 @@ class Archiver:
     def _ytdlp_base_cmd() -> list[str]:
         return [sys.executable, "-m", "yt_dlp"]
 
-    def _exec(self, cmd: list[str], *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+    def _exec(
+        self,
+        cmd: list[str],
+        *,
+        timeout: int | None = None,
+        on_line: Callable[[str], None] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         with self._proc_lock:
             if self._active_video_id and self._active_video_id in self._cancel_requested:
                 raise DownloadCancelledError("다운로드가 취소되었습니다.")
@@ -486,12 +527,65 @@ class Archiver:
             raise DownloadCancelledError("다운로드가 취소되었습니다.")
 
         try:
-            try:
-                stdout, stderr = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                _signal_process_tree(proc, force=True)
-                proc.communicate()
-                raise
+            if on_line is None:
+                try:
+                    stdout, stderr = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _signal_process_tree(proc, force=True)
+                    proc.communicate()
+                    raise
+            else:
+                stdout_chunks: list[str] = []
+                stderr_chunks: list[str] = []
+
+                def _drain(stream: Any, bucket: list[str]) -> None:
+                    buf = ""
+                    total = 0
+                    try:
+                        while True:
+                            ch = stream.read(256)
+                            if not ch:
+                                break
+                            bucket.append(ch)
+                            total += len(ch)
+                            while total > _STREAM_TAIL_CHARS and len(bucket) > 1:
+                                dropped = bucket.pop(0)
+                                total -= len(dropped)
+                            buf += ch
+                            parts = re.split(r"[\r\n]+", buf)
+                            buf = parts[-1]
+                            for line in parts[:-1]:
+                                if line:
+                                    try:
+                                        on_line(line)
+                                    except Exception:
+                                        pass
+                        if buf:
+                            try:
+                                on_line(buf)
+                            except Exception:
+                                pass
+                    finally:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+
+                t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+                t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+                t_out.start()
+                t_err.start()
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _signal_process_tree(proc, force=True)
+                    proc.wait()
+                    raise
+                finally:
+                    t_out.join(timeout=5)
+                    t_err.join(timeout=5)
+                stdout = "".join(stdout_chunks)
+                stderr = "".join(stderr_chunks)
         finally:
             with self._proc_lock:
                 if self._active_proc is proc:
@@ -739,6 +833,7 @@ class Archiver:
         args = [
             "--no-playlist",
             "--no-warnings",
+            "--newline",
             "--format",
             "bestvideo+bestaudio/best",
             "--merge-output-format",
@@ -802,18 +897,30 @@ class Archiver:
 
         with self._proc_lock:
             self._active_video_id = video_id
+
+        def _on_progress_line(line: str) -> None:
+            parsed = parse_progress_line(line)
+            if parsed is not None:
+                self._set_progress(video_id, parsed)
+
+        def _run_exec(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            try:
+                return self._exec(cmd, on_line=_on_progress_line)
+            except TypeError:
+                return self._exec(cmd)
+
         try:
             self._raise_if_cancelled(video_id)
             metadata = self._fetch_video_metadata(video_id)
             self._raise_if_cancelled(video_id)
             url = f"https://www.youtube.com/watch?v={video_id}"
-            proc = self._exec(self._ytdlp_base_cmd() + self._download_args(url))
+            proc = _run_exec(self._ytdlp_base_cmd() + self._download_args(url))
             self._raise_if_cancelled(video_id)
             if proc.returncode != 0:
                 err_text = _error_snippet(proc)
                 if is_auth_error(err_text):
                     if self.config.cookies_file and self.config.cookies_file.is_file():
-                        auth_proc = self._exec(
+                        auth_proc = _run_exec(
                             self._ytdlp_base_cmd() + self._download_args(url, authenticated=True)
                         )
                         self._raise_if_cancelled(video_id)
@@ -835,6 +942,7 @@ class Archiver:
             if not candidates:
                 raise DownloadError("다운로드 완료 파일을 찾지 못했습니다")
             source = max(candidates, key=lambda p: p.stat().st_mtime)
+            self._set_progress(video_id, "mp4 remux 중...")
             final_work_file = remux_to_mp4(source, exec_fn=self._exec)
             self._raise_if_cancelled(video_id)
 
@@ -855,11 +963,13 @@ class Archiver:
             filename = build_archive_filename(channel_name, upload_date, title, final_work_file.suffix.lstrip("."))
             target_path = resolve_collision_path(target_dir, filename)
             self._raise_if_cancelled(video_id)
+            self._set_progress(video_id, "보관 폴더 이동 중...")
             return atomic_move_file(final_work_file, target_dir, target_name=target_path.name)
         except DownloadCancelledError:
             self._cleanup_work_files(video_id)
             raise
         finally:
+            self._set_progress(video_id, None)
             with self._proc_lock:
                 if self._active_video_id == video_id:
                     self._active_video_id = None
