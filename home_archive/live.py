@@ -84,6 +84,12 @@ class LiveManager:
     def _signal_process(proc: Any) -> None:
         if proc.returncode is not None:
             return
+        if os.name == "posix":
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+                return
+            except (ProcessLookupError, PermissionError, OSError, AttributeError):
+                pass
         try:
             if os.name == "posix":
                 proc.send_signal(signal.SIGINT)
@@ -142,11 +148,13 @@ class LiveManager:
             log.exception("Failed to deliver live recording alert")
 
     async def _spawn_process(self, cmd: list[str]) -> asyncio.subprocess.Process:
-        return await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        kwargs: dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if os.name == "posix":
+            kwargs["start_new_session"] = True
+        return await asyncio.create_subprocess_exec(*cmd, **kwargs)
 
     def _build_live_cmd(self, video_id: str) -> list[str]:
         url = f"https://www.youtube.com/watch?v={video_id}"

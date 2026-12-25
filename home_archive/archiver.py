@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -321,6 +322,25 @@ def collect_system_metrics() -> dict[str, str]:
     return metrics
 
 
+def _signal_process_tree(proc: subprocess.Popen[str], *, force: bool = False) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "posix":
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
 def _error_snippet(proc: subprocess.CompletedProcess[str], limit: int = 500) -> str:
     combined = "\n".join(part.strip() for part in (proc.stderr, proc.stdout) if part and part.strip())
     return combined[-limit:] if combined else f"종료 코드 {proc.returncode}"
@@ -365,6 +385,20 @@ class Archiver:
                 log.warning("Failed to remove work file during cancel: %s", path)
         return removed
 
+    @staticmethod
+    def _cancel_proc_with_escalation(proc: subprocess.Popen[str], grace_seconds: float = 5.0) -> None:
+        if proc.poll() is not None:
+            return
+        _signal_process_tree(proc, force=False)
+
+        def _force_kill() -> None:
+            if proc.poll() is None:
+                _signal_process_tree(proc, force=True)
+
+        timer = threading.Timer(grace_seconds, _force_kill)
+        timer.daemon = True
+        timer.start()
+
     def cancel(self, video_id: str) -> str | None:
         proc: subprocess.Popen[str] | None = None
         is_active = False
@@ -374,11 +408,8 @@ class Archiver:
                 proc = self._active_proc
                 is_active = True
         if is_active:
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            if proc is not None:
+                self._cancel_proc_with_escalation(proc)
             return "downloading"
 
         if self.db.cancel_queued(video_id) > 0:
@@ -394,11 +425,8 @@ class Archiver:
                 self._cancel_requested.add(self._active_video_id)
                 proc = self._active_proc
                 active_count = 1
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+        if proc is not None:
+            self._cancel_proc_with_escalation(proc)
 
         pending_ids = [
             str(row["video_id"])
@@ -427,14 +455,16 @@ class Archiver:
             if self._active_video_id and self._active_video_id in self._cancel_requested:
                 raise DownloadCancelledError("다운로드가 취소되었습니다.")
 
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         cancelled_before_register = False
         with self._proc_lock:
             if self._active_video_id and self._active_video_id in self._cancel_requested:
@@ -444,12 +474,11 @@ class Archiver:
 
         if cancelled_before_register:
             try:
-                if proc.poll() is None:
-                    proc.terminate()
+                _signal_process_tree(proc)
                 try:
                     proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    _signal_process_tree(proc, force=True)
                     proc.communicate()
             except OSError:
                 pass
@@ -459,7 +488,7 @@ class Archiver:
             try:
                 stdout, stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _signal_process_tree(proc, force=True)
                 proc.communicate()
                 raise
         finally:
