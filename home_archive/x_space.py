@@ -1309,6 +1309,42 @@ class XSpaceManager:
             started += 1
         return started
 
+    async def request_download(self, url: str, *, now: float | None = None) -> tuple[str, str]:
+        """Queue and immediately start a one-shot download for an ended X Space URL."""
+        space_id, canonical_url = validate_x_space_url(url)
+        if space_id in self.active_recordings or space_id in self.active_replay_tasks:
+            return "already_active", f"이미 진행 중인 스페이스입니다: `{space_id}`"
+
+        existing = self.db.get_x_space(space_id)
+        if existing is not None and str(existing["status"]) in {"replaced", "finalized_live"}:
+            return "already_completed", f"이미 완료된 스페이스입니다: `{space_id}`"
+
+        if not await self._check_ready():
+            return "storage_error", self.last_error or "저장소 상태를 확인할 수 없습니다."
+
+        current = time.time() if now is None else now
+        title = str(existing.get("title") or space_id) if existing is not None else space_id
+        self.db.mark_x_space_checking_replay(
+            space_id,
+            url=canonical_url,
+            title=title,
+            live_path=str(existing["live_path"]) if existing and existing.get("live_path") else None,
+            replay_attempts=0,
+            next_replay_check_at=_utc_timestamp_from_epoch(current),
+            error=None,
+        )
+        task = asyncio.create_task(self._run_replay_check(space_id, now=current))
+        self.active_replay_tasks[space_id] = task
+        task.add_done_callback(lambda _, sid=space_id: self.active_replay_tasks.pop(sid, None))
+        log.info("[XSpace][리플레이 확인 중] %s (%s) 수동 1회 다운로드 시작", title, space_id)
+        return (
+            "started",
+            (
+                f"X 스페이스 1회 다운로드를 시작했습니다: `{space_id}`\n"
+                f"완료 시 `x_spaces/space_{space_id}.m4a`로 보관됩니다."
+            ),
+        )
+
     async def _download_replay(self, space_id: str, url: str) -> tuple[Path | None, str]:
         self.work_spaces_dir.mkdir(parents=True, exist_ok=True)
         output_stem = f"space_{space_id}_replay"
