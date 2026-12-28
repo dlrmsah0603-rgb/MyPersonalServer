@@ -26,13 +26,14 @@
   - Discord `/cookie_update` 첨부 파일 원격 갱신(Netscape 검증, `chmod 600`, 경로/내용 미노출)
   - `GEMINI_API_KEY` 설정 시 300자 이상 미분류 영구 실패 에러만 민감정보 마스킹 후 경량 REST API 요약
 - [x] **1.7 브랜치·배포 전략**: `develop` 브랜치에서 코드 구현·테스트 + `scripts/run-homedroid.sh` 작성 완료 후 실기기 검증 뒤 `master` 머지
+- [x] **1.8 X(트위터) 스페이스 2단계 아카이빙**: `ENABLE_X_SPACES=false` 기본 비활성(`ENABLE_LIVE_RECORDING` 독립), `home_archive/x_space.py`(`XSpaceManager`) 분리(`live.py` 미수정). `X_SPACE_URLS` + `X_SPACE_ACCOUNTS`(비공식 GraphQL/`avatar_content` 폴백)를 30~120초 지터 분산 폴링하고 429/인증 오류 시 10분 백오프. 1단계 실시간 녹화(`space_<ID>_live.m4a`, 세그먼트 재시도+`ffmpeg concat`) → 2단계 리플레이 확인(5분×5회, `ffprobe` 무결성 통과 시 리플레이 우선 교체 후 `_live` 삭제, 미생성/실패 시 `_live` 보존·확정) → `ARCHIVE_DIR/x_spaces/space_<ID>.m4a`. SQLite `x_spaces` 테이블, Discord `/status` 연동 및 `/xspace` 명령 추가.
 
 ---
 
 ## 2. 2단계 — Fold3 Homedroid 실기기 검증 체크리스트
 
 - [x] Alpine 패키지 설치: `apk add git python3 py3-pip py3-virtualenv py3-setuptools ffmpeg yt-dlp py3-psutil` (Alpine v3.25 / Python 3.14.11)
-- [x] venv 생성(`python3 -m venv --system-site-packages .venv`), `pip install -e .` 및 실기기 단위 테스트 통과 확인 (최신 53건 통과 — PC 검증 완료, 폴드3 `git pull` 후 재실행 가능)
+- [x] venv 생성(`python3 -m venv --system-site-packages .venv`), `pip install -e .` 및 실기기 단위 테스트 통과 확인 (최신 83건 통과 — PC 검증 완료, 폴드3 `git pull` 후 재실행 가능)
 - [x] `DATABASE_PATH`가 폰 내부 Linux 경로(`~/.local/share/home-archive/archive.sqlite3`)로 생성되는지 확인
 - [x] `mail_relay.json` 작성 후 네이버 메일(5,000건)·보조 Gmail(5,734건) 첫 실행 기준선 시딩 및 신규 메일 실제 전달 검증 완료 (증분 UID 검색 적용, 타임아웃 해소)
 - [ ] `scripts/run-homedroid.sh` 백그라운드 상시 구동(`nohup`) 및 강제 종료 시 자동 재시작/시그널 전달 확인
@@ -42,6 +43,7 @@
 - [ ] 실제 공개 영상 1건 + 라이브 리플레이 1건 + 인증 필요 영상 1건 종단 테스트 (`IRyShow`/`VideoRyS`, `[채널명] {YYYY-MM-DD} {제목}.mp4`, `.mp4` remux/`.mkv` 폴백, EXDEV 원자적 이동)
 - [ ] `DB_BACKUP_DIR` 주기적 SQLite 백업 사본 정상 생성 및 복원 가능성 확인
 - [ ] `ENABLE_LIVE_RECORDING=true` 전환 시 비공개 테스트 라이브 1건으로 적응형 감지(평소 30분 / 예정 시각 30초)/시작/종료(`SIGINT`)/`.mp4` remux/`IRyShow/` 이동 검증
+- [ ] `ENABLE_X_SPACES=true` 전환 후 실제 X 스페이스 1건(URL 감시·1단계 라이브 녹화·2단계 리플레이 확인 및 교체/`_live` 정리·`/xspace` 제어) 수동 종단 테스트
 - [ ] `develop` CI(Python 3.11/3.12, `ruff`, `pytest`) 통과 확인 후 `master` 머지
 
 ---

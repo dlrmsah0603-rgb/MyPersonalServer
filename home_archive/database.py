@@ -74,6 +74,22 @@ class ArchiveDB:
                     PRIMARY KEY(source_name, uidvalidity, uid)
                 )"""
             )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS x_spaces (
+                    space_id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    account TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    live_path TEXT,
+                    final_path TEXT,
+                    replay_attempts INTEGER NOT NULL DEFAULT 0,
+                    next_replay_check_at TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
             db.execute("UPDATE videos SET status='queued' WHERE status='downloading'")
 
     @staticmethod
@@ -537,3 +553,263 @@ class ArchiveDB:
             src_name = str(row["source_name"])
             result.setdefault(src_name, {})[str(row["status"])] = int(row["n"])
         return result
+
+    def get_x_space(self, space_id: str) -> dict[str, Any] | None:
+        with self.session() as db:
+            row = db.execute("SELECT * FROM x_spaces WHERE space_id=?", (space_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_x_spaces(
+        self,
+        *,
+        statuses: Iterable[str] | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        status_list = [str(s) for s in statuses] if statuses is not None else []
+        with self.session() as db:
+            if statuses is not None:
+                if not status_list:
+                    return []
+                placeholders = ",".join("?" for _ in status_list)
+                rows = db.execute(
+                    f"SELECT * FROM x_spaces WHERE status IN ({placeholders}) "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (*status_list, limit),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM x_spaces ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+    def upsert_x_space_waiting(
+        self,
+        space_id: str,
+        url: str,
+        *,
+        account: str = "",
+        title: str = "",
+    ) -> None:
+        with self.session() as db:
+            db.execute(
+                """INSERT INTO x_spaces(space_id, url, account, title, status)
+                VALUES(?,?,?,?,'waiting')
+                ON CONFLICT(space_id) DO UPDATE SET
+                    url=excluded.url,
+                    account=CASE WHEN excluded.account != '' THEN excluded.account ELSE x_spaces.account END,
+                    title=CASE WHEN excluded.title != '' THEN excluded.title ELSE x_spaces.title END,
+                    updated_at=CURRENT_TIMESTAMP""",
+                (space_id, url, account, title),
+            )
+
+    def reset_x_space_waiting(self, space_id: str) -> None:
+        with self.session() as db:
+            db.execute(
+                """UPDATE x_spaces
+                SET status='waiting', live_path=NULL, next_replay_check_at=NULL, error=NULL,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE space_id=?""",
+                (space_id,),
+            )
+
+    def mark_x_space_recording(
+        self,
+        space_id: str,
+        url: str,
+        *,
+        account: str = "",
+        title: str = "",
+        live_path: str | None = None,
+    ) -> None:
+        with self.session() as db:
+            db.execute(
+                """INSERT INTO x_spaces(space_id, url, account, title, status, live_path, next_replay_check_at, error)
+                VALUES(?,?,?,?,'recording',?,NULL,NULL)
+                ON CONFLICT(space_id) DO UPDATE SET
+                    url=excluded.url,
+                    account=CASE WHEN excluded.account != '' THEN excluded.account ELSE x_spaces.account END,
+                    title=CASE WHEN excluded.title != '' THEN excluded.title ELSE x_spaces.title END,
+                    status='recording',
+                    live_path=COALESCE(excluded.live_path, x_spaces.live_path),
+                    next_replay_check_at=NULL,
+                    error=NULL,
+                    updated_at=CURRENT_TIMESTAMP""",
+                (space_id, url, account, title, live_path),
+            )
+
+    def mark_x_space_checking_replay(
+        self,
+        space_id: str,
+        *,
+        url: str | None = None,
+        account: str = "",
+        title: str | None = None,
+        live_path: str | None = None,
+        replay_attempts: int = 0,
+        next_replay_check_at: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        clean_title = title if title is not None else ""
+        with self.session() as db:
+            if url is not None:
+                db.execute(
+                    """INSERT INTO x_spaces(
+                        space_id, url, account, title, status, live_path,
+                        replay_attempts, next_replay_check_at, error
+                    )
+                    VALUES(?,?,?,?,'checking_replay',?,?,?,?)
+                    ON CONFLICT(space_id) DO UPDATE SET
+                        url=excluded.url,
+                        account=CASE WHEN excluded.account != '' THEN excluded.account ELSE x_spaces.account END,
+                        title=CASE WHEN excluded.title != '' THEN excluded.title ELSE x_spaces.title END,
+                        status='checking_replay',
+                        live_path=COALESCE(excluded.live_path, x_spaces.live_path),
+                        replay_attempts=excluded.replay_attempts,
+                        next_replay_check_at=excluded.next_replay_check_at,
+                        error=excluded.error,
+                        updated_at=CURRENT_TIMESTAMP""",
+                    (
+                        space_id,
+                        url,
+                        account,
+                        clean_title,
+                        live_path,
+                        int(replay_attempts),
+                        next_replay_check_at,
+                        error,
+                    ),
+                )
+            else:
+                db.execute(
+                    """UPDATE x_spaces
+                    SET account=CASE WHEN ? != '' THEN ? ELSE account END,
+                        title=CASE WHEN ? != '' THEN ? ELSE title END,
+                        status='checking_replay',
+                        live_path=COALESCE(?, live_path),
+                        replay_attempts=?,
+                        next_replay_check_at=?,
+                        error=?,
+                        updated_at=CURRENT_TIMESTAMP
+                    WHERE space_id=?""",
+                    (
+                        account,
+                        account,
+                        clean_title,
+                        clean_title,
+                        live_path,
+                        int(replay_attempts),
+                        next_replay_check_at,
+                        error,
+                        space_id,
+                    ),
+                )
+
+    def mark_x_space_replaced(
+        self,
+        space_id: str,
+        final_path: str,
+        *,
+        title: str | None = None,
+    ) -> None:
+        clean_title = title if title is not None else ""
+        with self.session() as db:
+            db.execute(
+                """UPDATE x_spaces
+                SET status='replaced',
+                    final_path=?,
+                    live_path=NULL,
+                    next_replay_check_at=NULL,
+                    error=NULL,
+                    title=CASE WHEN ? != '' THEN ? ELSE title END,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE space_id=?""",
+                (final_path, clean_title, clean_title, space_id),
+            )
+
+    def mark_x_space_finalized_live(
+        self,
+        space_id: str,
+        final_path: str,
+        *,
+        title: str | None = None,
+    ) -> None:
+        clean_title = title if title is not None else ""
+        with self.session() as db:
+            db.execute(
+                """UPDATE x_spaces
+                SET status='finalized_live',
+                    final_path=?,
+                    live_path=NULL,
+                    next_replay_check_at=NULL,
+                    error=NULL,
+                    title=CASE WHEN ? != '' THEN ? ELSE title END,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE space_id=?""",
+                (final_path, clean_title, clean_title, space_id),
+            )
+
+    def mark_x_space_failed(
+        self,
+        space_id: str,
+        error: str,
+        *,
+        live_path: str | None = None,
+        title: str | None = None,
+    ) -> None:
+        clean_title = title if title is not None else ""
+        with self.session() as db:
+            db.execute(
+                """UPDATE x_spaces
+                SET status='failed',
+                    error=?,
+                    next_replay_check_at=NULL,
+                    live_path=COALESCE(?, live_path),
+                    title=CASE WHEN ? != '' THEN ? ELSE title END,
+                    updated_at=CURRENT_TIMESTAMP
+                WHERE space_id=?""",
+                (error, live_path, clean_title, clean_title, space_id),
+            )
+
+    def fetch_due_x_space_replays(
+        self,
+        *,
+        now_utc: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        cutoff = now_utc or _utc_timestamp()
+        with self.session() as db:
+            rows = db.execute(
+                """SELECT * FROM x_spaces
+                WHERE status='checking_replay'
+                  AND (next_replay_check_at IS NULL OR next_replay_check_at <= ?)
+                ORDER BY next_replay_check_at ASC, updated_at ASC
+                LIMIT ?""",
+                (cutoff, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def x_space_counts_by_status(self) -> dict[str, int]:
+        with self.session() as db:
+            rows = db.execute("SELECT status, count(*) AS n FROM x_spaces GROUP BY status").fetchall()
+            return {str(row["status"]): int(row["n"]) for row in rows}
+
+    def has_saved_x_space_targets(self) -> bool:
+        return self.has_setting("x_space_urls_json") or self.has_setting("x_space_accounts_json")
+
+    def load_x_space_targets(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        urls = tuple(item.strip() for item in self._load_json_list("x_space_urls_json") if item.strip())
+        accounts = tuple(
+            item.lstrip("@").strip()
+            for item in self._load_json_list("x_space_accounts_json")
+            if item.lstrip("@").strip()
+        )
+        return urls, accounts
+
+    def save_x_space_targets(self, urls: Iterable[str], accounts: Iterable[str]) -> None:
+        clean_urls = list(dict.fromkeys(item.strip() for item in urls if item.strip()))
+        clean_accounts = list(
+            dict.fromkeys(item.lstrip("@").strip() for item in accounts if item.lstrip("@").strip())
+        )
+        self.set_setting("x_space_urls_json", json.dumps(clean_urls, ensure_ascii=False))
+        self.set_setting("x_space_accounts_json", json.dumps(clean_accounts, ensure_ascii=False))

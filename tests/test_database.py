@@ -172,6 +172,75 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(db.mark_cancelled("new00000001", "New Upcoming", "ch"))
         self.assertEqual(db.get_video("new00000001")["status"], "cancelled")
 
+    def test_x_spaces_lifecycle_and_targets(self) -> None:
+        db = ArchiveDB(self.db_path)
+        sid = "1spaceDbTest1"
+        url = f"https://x.com/i/spaces/{sid}"
+
+        db.upsert_x_space_waiting(sid, url, account="host1", title="Space 1")
+        row = db.get_x_space(sid)
+        assert row is not None
+        self.assertEqual(row["status"], "waiting")
+        self.assertEqual(row["account"], "host1")
+
+        db.mark_x_space_recording(sid, url, title="Space 1 Live", live_path="/work/live.m4a")
+        # Waiting upsert must NOT overwrite active recording status.
+        db.upsert_x_space_waiting(sid, url, account="", title="")
+        row = db.get_x_space(sid)
+        assert row is not None
+        self.assertEqual(row["status"], "recording")
+        self.assertEqual(row["live_path"], "/work/live.m4a")
+        self.assertEqual(row["title"], "Space 1 Live")
+
+        db.mark_x_space_checking_replay(
+            sid,
+            replay_attempts=1,
+            next_replay_check_at="2026-12-28 12:00:00",
+            error="not ready",
+        )
+        self.assertEqual(db.fetch_due_x_space_replays(now_utc="2026-12-28 11:59:59"), [])
+        due = db.fetch_due_x_space_replays(now_utc="2026-12-28 12:00:00")
+        self.assertEqual([item["space_id"] for item in due], [sid])
+        self.assertEqual(due[0]["live_path"], "/work/live.m4a")
+
+        db.mark_x_space_replaced(sid, "/archive/space.m4a", title="Space 1 Final")
+        row_done = db.get_x_space(sid)
+        assert row_done is not None
+        self.assertEqual(row_done["status"], "replaced")
+        self.assertEqual(row_done["final_path"], "/archive/space.m4a")
+        self.assertIsNone(row_done["live_path"])
+
+        db.mark_x_space_checking_replay(
+            "1spaceDbTest2",
+            url="https://x.com/i/spaces/1spaceDbTest2",
+            live_path="/work/live2.m4a",
+            replay_attempts=5,
+            next_replay_check_at="2026-12-28 12:00:00",
+        )
+        db.mark_x_space_finalized_live("1spaceDbTest2", "/archive/live2.m4a")
+        db.mark_x_space_checking_replay(
+            "1spaceDbTest3",
+            url="https://x.com/i/spaces/1spaceDbTest3",
+            live_path="/work/live3.m4a",
+        )
+        db.mark_x_space_failed("1spaceDbTest3", "boom")
+        row_fail = db.get_x_space("1spaceDbTest3")
+        assert row_fail is not None
+        self.assertEqual(row_fail["live_path"], "/work/live3.m4a")
+        self.assertEqual(
+            db.x_space_counts_by_status(),
+            {"replaced": 1, "finalized_live": 1, "failed": 1},
+        )
+        self.assertEqual(len(db.list_x_spaces(statuses=("failed", "replaced"))), 2)
+
+        self.assertFalse(db.has_saved_x_space_targets())
+        db.save_x_space_targets(
+            (url, url),
+            ("@HostOne", "HostOne"),
+        )
+        self.assertTrue(db.has_saved_x_space_targets())
+        self.assertEqual(db.load_x_space_targets(), ((url,), ("HostOne",)))
+
 
 if __name__ == "__main__":
     unittest.main()

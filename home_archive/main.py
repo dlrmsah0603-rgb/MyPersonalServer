@@ -10,6 +10,7 @@ from .config import Config
 from .database import ArchiveDB
 from .live import LiveManager
 from .mail_relay import MailRelay, load_mail_relay_config
+from .x_space import XSpaceManager
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +25,29 @@ async def _run_mail_relay_only(mail_relay: MailRelay, interval_minutes: int) -> 
         await asyncio.sleep(interval_seconds)
 
 
+async def _run_x_spaces_only(x_space_manager: XSpaceManager) -> None:
+    log.info("Running X Spaces monitor loop (%s)", x_space_manager.status_summary())
+    try:
+        while True:
+            await x_space_manager.tick()
+            await asyncio.sleep(10)
+    finally:
+        await x_space_manager.stop_all()
+
+
+async def _run_headless(
+    mail_relay: MailRelay | None,
+    x_space_manager: XSpaceManager | None,
+    interval_minutes: int,
+) -> None:
+    coros = []
+    if mail_relay is not None:
+        coros.append(_run_mail_relay_only(mail_relay, interval_minutes))
+    if x_space_manager is not None:
+        coros.append(_run_x_spaces_only(x_space_manager))
+    await asyncio.gather(*coros)
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -31,12 +55,19 @@ def main() -> None:
     )
     config = Config.from_env()
     discord_configured = bool(config.token and config.allowed_user_ids)
-    if not discord_configured and not config.mail_relay_enabled:
+    if not discord_configured and not config.mail_relay_enabled and not config.enable_x_spaces:
         if not config.allowed_user_ids:
             raise SystemExit("DISCORD_ALLOWED_USER_IDS에 본인 Discord 숫자 ID를 설정해야 합니다.")
         raise SystemExit("DISCORD_TOKEN을 .env에 설정해야 합니다.")
 
     db = ArchiveDB(config.database_path)
+
+    if db.has_saved_x_space_targets():
+        saved_urls, saved_accounts = db.load_x_space_targets()
+        object.__setattr__(config, "x_space_urls", saved_urls)
+        object.__setattr__(config, "x_space_accounts", saved_accounts)
+    elif config.x_space_urls or config.x_space_accounts:
+        db.save_x_space_targets(config.x_space_urls, config.x_space_accounts)
 
     mail_relay: MailRelay | None = None
     if config.mail_relay_enabled:
@@ -50,14 +81,29 @@ def main() -> None:
             except Exception as exc:
                 log.warning("Failed to load mail relay config (%s); continuing without mail relay", exc)
 
+    archiver = Archiver(config, db)
+    x_space_manager = XSpaceManager(config, db, archiver)
+
     if not discord_configured:
-        if mail_relay is None:
-            raise SystemExit("Discord 설정이 없고 메일 릴레이도 초기화되지 않았습니다. MAIL_RELAY_CONFIG를 확인하세요.")
-        log.warning("Discord 설정(DISCORD_TOKEN/DISCORD_ALLOWED_USER_IDS)이 비어 있어 메일 릴레이 단독 모드로 실행합니다.")
+        active_x_spaces = x_space_manager if config.enable_x_spaces else None
+        if mail_relay is None and active_x_spaces is None:
+            raise SystemExit(
+                "Discord 설정이 없고 메일 릴레이/X 스페이스도 활성화되지 않았습니다. 설정을 확인하세요."
+            )
+        if active_x_spaces is None and mail_relay is not None:
+            log.warning(
+                "Discord 설정(DISCORD_TOKEN/DISCORD_ALLOWED_USER_IDS)이 비어 있어 메일 릴레이 단독 모드로 실행합니다."
+            )
+            try:
+                asyncio.run(_run_mail_relay_only(mail_relay, config.mail_poll_interval_minutes))
+            except KeyboardInterrupt:
+                log.info("Mail-relay-only mode stopped.")
+            return
+        log.warning("Discord 설정이 비어 있어 단독 백그라운드 모드로 실행합니다.")
         try:
-            asyncio.run(_run_mail_relay_only(mail_relay, config.mail_poll_interval_minutes))
+            asyncio.run(_run_headless(mail_relay, active_x_spaces, config.mail_poll_interval_minutes))
         except KeyboardInterrupt:
-            log.info("Mail-relay-only mode stopped.")
+            log.info("Headless mode stopped.")
         return
 
     for label, path, sentinel in (
@@ -89,10 +135,16 @@ def main() -> None:
     elif config.keywords:
         db.set_setting("keywords", ",".join(config.keywords))
 
-    archiver = Archiver(config, db)
     live_manager = LiveManager(config, db, archiver)
 
-    bot = create_bot(config, db, archiver, live_manager=live_manager, mail_relay=mail_relay)
+    bot = create_bot(
+        config,
+        db,
+        archiver,
+        live_manager=live_manager,
+        mail_relay=mail_relay,
+        x_space_manager=x_space_manager,
+    )
     bot.run(config.token, log_handler=None)
 
 

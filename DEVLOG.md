@@ -1,5 +1,19 @@
 # 개발일지 (DEVLOG)
 
+## 2026-12-28 — X(트위터) 스페이스 2단계 아카이빙 기능 구현
+
+### 1. 구현 요약
+- `home_archive/x_space.py` (`XSpaceManager`): `live.py`는 변경하지 않고 독립 모듈로 구현 (`ENABLE_X_SPACES=false` 기본 비활성, `ENABLE_LIVE_RECORDING`과 독립).
+  - **감시 루프**: `X_SPACE_URLS` 및 `X_SPACE_ACCOUNTS`(Netscape `cookies.txt`의 `auth_token`/`ct0` 기반 비공식 GraphQL `UserByScreenName`/`AudioSpaceByAuthorId` + `avatar_content` 폴백, 실패 시 경고 후 건너뜀)를 30~120초 랜덤 지터로 분산 폴링. HTTP 429·인증 오류 감지 시 10분 백오프 및 Discord 알림.
+  - **1단계(실시간 녹화)**: `WORK_DIR/x_spaces/space_<ID>_live.m4a` (`--part` 임시 파일 사용으로 기존 `*.part` 필터와 호환). 네트워크 끊김 시 방송이 `live` 상태면 `partN.m4a` 세그먼트 재시도(`X_SPACE_LIVE_RETRIES=5`, 10초 대기) 후 `ffmpeg concat` 병합.
+  - **2단계(리플레이 확인 및 교체)**: 방송 종료 감지 후 5분 간격×최대 5회 리플레이 확인. 리플레이가 유효하면(`ffprobe` 파싱, 오디오 스트림 존재, 길이>0, 크기>0 — 길이 비교 없이 리플레이 우선) `ARCHIVE_DIR/x_spaces/space_<ID>.m4a`로 원자적 이동 후 `_live` 삭제. 실패 시 `_live` 보존, 리플레이 미생성으로 최대 횟수 소진 시 `_live` 확정.
+- `home_archive/config.py`, `.env.example`: `ENABLE_X_SPACES`, `X_SPACE_*`, `X_COOKIES_FILE`, `X_GRAPHQL_*` 설정 추가.
+- `home_archive/database.py`: `x_spaces` 테이블 및 상태 전이/리플레이 스케줄링/대상 영속화 헬퍼 추가 (재시작 시 진행 중 리플레이 확인 및 `_live` 파일 복구).
+- `home_archive/bot.py`, `home_archive/main.py`: `x_space_poll` 루프, `/status` 내 `X 스페이스:` 표시, `/xspace <list|add|remove|status>` 슬래시 명령, Discord 미설정 단독 실행 모드 연동.
+- **테스트 & 문서**: `tests/test_x_space.py` 추가 및 `test_config.py`/`test_database.py`/`test_bot_logic.py` 보강(총 83개 테스트), `README.md` 내 수동 실테스트 절차 문서화.
+
+---
+
 ## 2026-12-20 — 2단계 구현 및 갤럭시 Z 폴드3 실기기 메일 릴레이 검증 완료
 
 ### 1. 설계 확정 (`/grill-me`) 및 2단계 기능 구현

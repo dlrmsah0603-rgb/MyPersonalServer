@@ -3,10 +3,10 @@
 [![CI](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml/badge.svg)](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Homedroid%20%2F%20Alpine%20Linux-0D597F?logo=alpinelinux&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-62%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-83%20passing-brightgreen)
 
 **안드로이드 공기계(갤럭시 Z 폴드3 기준) + Homedroid(Alpine Linux)**에서 24시간 저전력으로 구동하는 개인 홈서버입니다.  
-YouTube VOD·라이브 아카이빙, 다중 소스 메일 릴레이(네이버·보조 Gmail → 메인 Gmail), Discord 원격 상태 점검·제어를 하나의 경량 Python 서비스로 제공합니다.
+YouTube VOD·라이브 아카이빙, X(트위터) 스페이스 2단계 아카이빙, 다중 소스 메일 릴레이(네이버·보조 Gmail → 메인 Gmail), Discord 원격 상태 점검·제어를 하나의 경량 Python 서비스로 제공합니다.
 
 > [!IMPORTANT]
 > **보안 및 운영 원칙**
@@ -21,17 +21,21 @@ YouTube VOD·라이브 아카이빙, 다중 소스 메일 릴레이(네이버·�
 ```mermaid
 flowchart LR
     YT["YouTube<br/>/videos · /streams"] --> ARCH["Archiver & LiveManager<br/>yt-dlp + ffmpeg remux"]
+    XS["X (Twitter) Spaces<br/>URL · 계정 GraphQL"] --> XSM["XSpaceManager<br/>1단계 녹화 → 2단계 리플레이 교체"]
     ARCH --> WORK["SN770M (exFAT)<br/>WORK_DIR 임시 캐시"]
-    WORK -->|"EXDEV 안전 원자적 이동"| HDD["4TB HDD (exFAT)<br/>IRyShow/ · VideoRyS/"]
+    XSM --> WORK
+    WORK -->|"EXDEV 안전 원자적 이동"| HDD["4TB HDD (exFAT)<br/>IRyShow/ · VideoRyS/ · x_spaces/"]
 
     MAIL["Naver / Sub Gmail<br/>IMAP (BODY.PEEK)"] --> RELAY["MailRelay<br/>증분 UID 폴링"]
     RELAY -->|"IMAP APPEND"| GMAIL["Main Gmail<br/>NAVER · SUB_GMAIL"]
 
     DB[("SQLite DB<br/>폰 내부 Linux 저장소")] <--> ARCH
+    DB <--> XSM
     DB <--> RELAY
     DB -.->|"주기적 backup()"| WORK
 
     DC["Discord Bot<br/>슬래시 명령 · 능동 알림"] <--> ARCH
+    DC <--> XSM
     DC <--> RELAY
 ```
 
@@ -43,24 +47,27 @@ flowchart LR
 | --- | --- |
 | **VOD 아카이빙** | 본인 채널(`OWNER_CHANNELS`) 전체 수집, 타 채널은 제목·설명·태그 키워드 정규화 매칭 수집. 첫 스캔 기준선 시딩(`seeded`)으로 과거 영상 일괄 다운로드 폭주 방지 |
 | **적응형 라이브 감시** | `ENABLE_LIVE_RECORDING=false` 기본 비활성. 활성화 시 평소 **30분**마다 `/streams`를 감시하고, 예정 스트림(`is_upcoming`)이 뜨면 **예정 시각부터 30초마다** 해당 영상만 집중 확인 후 시작 즉시 별도 서브프로세스로 녹화(`--live-from-start`, 연기·취소 자동 대응) |
+| **X 스페이스 2단계 아카이빙** | `ENABLE_X_SPACES=false` 기본 비활성(`ENABLE_LIVE_RECORDING` 독립). 스페이스 URL(`X_SPACE_URLS`) + 계정(`X_SPACE_ACCOUNTS`, 쿠키 기반 비공식 GraphQL/`avatar_content` 폴백)을 **30~120초 랜덤 지터**로 분산 감시. 1단계 실시간 녹화(`space_<ID>_live.m4a`, 끊김 시 세그먼트 재시도·`ffmpeg concat`) 후 2단계에서 **5분×최대 5회** 리플레이 확인·무결성 검증(`ffprobe`) 통과 시 `space_<ID>.m4a`로 교체, 실패·미생성 시 `_live` 보존/확정 |
 | **저발열 무재인코딩 Remux** | 최고화질 우선 다운로드 후 `ffmpeg -c copy` 스트림 복사로 `.mp4` remux (불가 코덱이면 `.mkv` 폴백). 실시간 트랜스코딩 없음 |
 | **저장소 안전성 & 복구** | 드라이브 간 이동(`EXDEV`) 원자적 복사(`tmp` → `fsync` → 크기 검증 → `replace`), 마운트/센티넬 가드(`.mount_ok`), 작업·보관 여유 공간 임계치 분리(`30GB` / `400GB`), 지수 백오프 재시도, 고아 임시 파일 정리, SQLite 주기적 `backup()` |
 | **다중 소스 메일 릴레이** | 네이버 메일·보조 Gmail 등 N개 계정을 메인 Gmail 지정 라벨(`NAVER`, `SUB_GMAIL` 등)로 IMAP `APPEND` 적재. 첫 실행 기준선 UID 시딩, 이후 `UID <max+1>:*` 증분 검색, 동일 계정 순환 전달 차단. **Discord 미설정 시 단독 실행 모드 자동 진입** |
-| **쿠키 & 에러 요약** | 공개 영상은 쿠키 없이 시도하고 인증 오류 시에만 `COOKIES_FILE` 조건부 재시도. `GEMINI_API_KEY` 설정 시 300자 이상 미분류 영구 실패만 민감정보 마스킹 후 경량 REST API 요약 |
-| **Discord 원격 제어** | `DISCORD_ALLOWED_USER_IDS` 허용 사용자 전용 슬래시 명령 14종 + 저장소·쿠키·영구 실패·업데이트 능동 알림 + `psutil` 기반 RAM/CPU/배터리 표시 |
+| **쿠키 & 에러 요약** | 공개 영상은 쿠키 없이 시도하고 인증 오류 시에만 `COOKIES_FILE` 조건부 재시도. X 스페이스는 `X_COOKIES_FILE`(미지정 시 `COOKIES_FILE`) 사용. `GEMINI_API_KEY` 설정 시 300자 이상 미분류 영구 실패만 민감정보 마스킹 후 경량 REST API 요약 |
+| **Discord 원격 제어** | `DISCORD_ALLOWED_USER_IDS` 허용 사용자 전용 슬래시 명령 15종 + 저장소·쿠키·영구 실패·스페이스·업데이트 능동 알림 + `psutil` 기반 RAM/CPU/배터리 표시 |
 
 ---
 
 ## 보관 폴더 및 파일명 규칙
 
-중복 판별은 SQLite `video_id` 기준으로 유지하고, 실제 보관 파일은 Direct Play·탐색 편의성을 위해 아래 구조로 저장합니다. (exFAT 금지 문자 자동 치환, 동명 파일 충돌 시 `(2)` 접미사 부여)
+중복 판별은 SQLite `video_id`/`space_id` 기준으로 유지하고, 실제 보관 파일은 Direct Play·탐색 편의성을 위해 아래 구조로 저장합니다. (exFAT 금지 문자 자동 치환, 동명 파일 충돌 시 `(2)` 접미사 부여)
 
 ```text
 ARCHIVE_DIR/
 ├── IRyShow/                                   # 기본 폴더명 — 실시간 라이브 · 라이브 리플레이 (is_live / was_live)
 │   └── [채널명] 2026-12-20 방송 제목.mp4
-└── VideoRyS/                                  # 기본 폴더명 — 일반 업로드 영상
-    └── [채널명] 2026-12-20 영상 제목.mp4
+├── VideoRyS/                                  # 기본 폴더명 — 일반 업로드 영상
+│   └── [채널명] 2026-12-20 영상 제목.mp4
+└── x_spaces/                                  # X(트위터) 스페이스 2단계 확정 파일
+    └── space_<ID>.m4a
 ```
 
 ---
@@ -102,7 +109,7 @@ vi .env
   vi mail_relay.json
   ```
   > 네이버·Gmail 모두 **2단계 인증 + 앱 비밀번호**와 IMAP 사용 설정이 필요합니다.  
-  > `DISCORD_TOKEN` / `DISCORD_ALLOWED_USER_IDS`를 비워 둔 채 `MAIL_RELAY_ENABLED=true`만 켜면 **메일 릴레이 단독 실행 모드**로 바로 동작합니다.
+  > `DISCORD_TOKEN` / `DISCORD_ALLOWED_USER_IDS`를 비워 둔 채 `MAIL_RELAY_ENABLED=true` 또는 `ENABLE_X_SPACES=true`만 켜면 **단독 실행 모드**로 바로 동작합니다.
 
 ### 3. 상시 실행 (자동 재시작 래퍼)
 
@@ -120,6 +127,44 @@ tail -f ~/home-archive.log
 > [!TIP]
 > **권장 안드로이드 기기 설정 (갤럭시 Z 폴드3 기준)**: 배터리 보호(**최대 80% 충전 제한**), 고속 충전 끄기, 통풍이 잘 되는 곳에 거치(폴더블 기기는 펼치거나 세워 방열 확보), 안드로이드 배터리 최적화에서 **Homedroid 앱 제외(제한 없음)**.
 
+### 4. X 스페이스 수동 실테스트 절차
+
+자동 테스트는 `yt-dlp`/`ffmpeg`/`ffprobe`/X API를 모킹해 실행하므로, 실제 X 스페이스 동작은 아래 순서로 실기기에서 검증하세요.
+
+1. **X 쿠키 준비 (Netscape 형식)**:
+   - 브라우저 확장 등으로 `x.com` 로그인 쿠키(`auth_token`, `ct0` 포함)를 `cookies.txt`로 내보내 홈서버에 저장하고 권한을 제한합니다.
+   ```sh
+   chmod 600 ~/.local/share/home-archive/x_cookies.txt
+   ```
+2. **`.env` 설정**:
+   ```sh
+   ENABLE_X_SPACES=true
+   X_COOKIES_FILE=~/.local/share/home-archive/x_cookies.txt
+   X_SPACE_URLS=https://x.com/i/spaces/<TEST_SPACE_ID>
+   # 계정 감시 테스트 시 (비공식 GraphQL — 실패 시 경고 후 스킵)
+   X_SPACE_ACCOUNTS=<target_handle>
+   X_SPACE_POLL_MIN_SECONDS=30
+   X_SPACE_POLL_MAX_SECONDS=120
+   X_SPACE_LIVE_RETRIES=5
+   X_SPACE_REPLAY_CHECK_MINUTES=5
+   X_SPACE_REPLAY_CHECK_MAX=5
+   ```
+3. **실행 및 로그 확인**:
+   ```sh
+   ./scripts/run-homedroid.sh 2>&1 | tee ~/x-space-test.log
+   ```
+   로그에서 아래 한글 상태 전환을 확인합니다.
+   - `[XSpace][대기 중]` — 폴링 대기, 계정 조회 스킵 또는 백오프 진입
+   - `[XSpace][라이브 녹화 중]` — `WORK_DIR/x_spaces/space_<ID>_live.part*.m4a` 녹화 및 재시도
+   - `[XSpace][리플레이 확인 중]` — 방송 종료 후 5분×최대 5회 리플레이 재확인
+   - `[XSpace][교체 완료]` / `[XSpace][교체 완료(라이브 확정)]` — 최종 교체·확정 완료
+   - `[XSpace][실패]` — 녹화본·리플레이 모두 없을 때 실패 처리
+4. **결과 검증**:
+   - `ls -lh "$ARCHIVE_DIR/x_spaces/space_<TEST_SPACE_ID>.m4a"`
+   - `ffprobe -v error -show_entries format=duration:stream=codec_name,codec_type -of json "$ARCHIVE_DIR/x_spaces/space_<TEST_SPACE_ID>.m4a"`
+   - 리플레이 교체 성공 시 `WORK_DIR/x_spaces/space_<TEST_SPACE_ID>_live.m4a`가 삭제되었는지 확인합니다.
+   - Discord 사용 시 `/status` 및 `/xspace status`로 상태/개수가 일치하는지 확인합니다.
+
 ---
 
 ## Discord 슬래시 명령어
@@ -128,7 +173,8 @@ tail -f ~/home-archive.log
 
 | 명령어 | 설명 |
 | --- | --- |
-| `/status` | 임시·보관 디스크 여유, 작업 상태별 건수, 라이브·메일 릴레이 상태, DB 백업, RAM/CPU/배터리, 쿠키·`yt-dlp` 상태 조회 |
+| `/status` | 임시·보관 디스크 여유, 작업 상태별 건수, 라이브·메일 릴레이·X 스페이스 상태, DB 백업, RAM/CPU/배터리, 쿠키·`yt-dlp` 상태 조회 |
+| `/xspace <action> [target]` | X 스페이스 감시 대상 관리 및 상세 조회 (`list`, `add`, `remove`, `status`) |
 | `/download <url> [force]` | YouTube URL 수동 대기열 추가 및 즉시 처리 예약 (`force: true` 시 완료 영상 재다운로드) |
 | `/queue` | 현재 다운로드·라이브 녹화 중이거나 대기·예정 중인 영상 목록 조회 |
 | `/cancel <target>` | YouTube URL, 11자리 영상 ID 또는 `all`로 다운로드·대기·라이브 녹화·예정 감시 취소 |
@@ -167,6 +213,14 @@ tail -f ~/home-archive.log
 | `ENABLE_LIVE_RECORDING` / `LIVE_MAX_CONCURRENT` | `false` / `2` | 라이브 감시·녹화 활성화 여부 및 동시 녹화 상한 |
 | `LIVE_POLL_INTERVAL_MINUTES` / `LIVE_UPCOMING_POLL_SECONDS` | `30` / `30` | 평소 `/streams` 스캔 주기(분) / 예정 시각 이후 집중 감시 주기(초) |
 | `LIVE_UPCOMING_LEAD_SECONDS` / `LIVE_UPCOMING_MAX_WAIT_MINUTES` | `0` / `120` | 예정 시각 앞당김(초) / 대기방 최대 추적 시간(분) |
+| `ENABLE_X_SPACES` / `X_SPACE_MAX_CONCURRENT` | `false` / `2` | X 스페이스 2단계 아카이빙 활성화 여부 및 동시 녹화 상한 |
+| `X_SPACE_URLS` / `X_SPACE_ACCOUNTS` | 없음 | 감시할 스페이스 URL 및 X 계정 핸들(쉼표 구분, `@` 생략 가능) |
+| `X_COOKIES_FILE` | 없음(`COOKIES_FILE` 폴백) | X 스페이스 전용 Netscape `cookies.txt` 경로 (`chmod 600` 권장) |
+| `X_SPACE_POLL_MIN_SECONDS` / `X_SPACE_POLL_MAX_SECONDS` | `30` / `120` | 대상별 랜덤 지터 폴링 간격 범위(초) |
+| `X_SPACE_LIVE_RETRIES` / `X_SPACE_LIVE_RETRY_DELAY_SECONDS` | `5` / `10` | 1단계 라이브 끊김 시 세그먼트 재시도 횟수 및 대기(초) |
+| `X_SPACE_REPLAY_CHECK_MINUTES` / `X_SPACE_REPLAY_CHECK_MAX` | `5` / `5` | 2단계 리플레이 재확인 간격(분) 및 최대 횟수 |
+| `X_SPACE_BACKOFF_SECONDS` | `600` | HTTP 429·인증 오류 감지 시 백오프 대기 시간(초) |
+| `X_GRAPHQL_USER_QUERY_ID` / `X_GRAPHQL_SPACE_QUERY_ID` | 기본 내장 ID | X 계정 감시용 비공식 GraphQL query ID 오버라이드 |
 | `COOKIES_FILE` | 없음 | 조건부 인증용 Netscape `cookies.txt` 경로 |
 | `YTDLP_UPDATE_INTERVAL_HOURS` / `YTDLP_UPDATE_CMD` | `168` / pip 기본 | 유휴 시 `yt-dlp` 업데이트 주기 및 커스텀 명령 |
 | `GEMINI_API_KEY` / `GEMINI_SUMMARY_MODEL` | 없음 / `gemini-2.5-flash-lite` | 미분류 장문 영구 실패 에러 제한적 요약용 API 설정 |
@@ -181,18 +235,19 @@ tail -f ~/home-archive.log
 ```text
 .
 ├── home_archive/
-│   ├── main.py          # 진입점 (전체 모드 / 메일 릴레이 단독 모드)
+│   ├── main.py          # 진입점 (전체 모드 / 메일 릴레이·X 스페이스 단독 모드)
 │   ├── config.py        # 환경변수 파싱 및 기본값
-│   ├── database.py      # SQLite 상태 관리, 마이그레이션, backup(), 메일 UID 저장
+│   ├── database.py      # SQLite 상태 관리, 마이그레이션, backup(), x_spaces, 메일 UID 저장
 │   ├── archiver.py      # VOD 스캔·다운로드·MP4 remux·EXDEV 이동·yt-dlp 업데이트
 │   ├── live.py          # 적응형 라이브 감시(30분/30초) 및 별도 서브프로세스 녹화 매니저
+│   ├── x_space.py       # X 스페이스 2단계 아카이빙 매니저 (지터 폴링·세그먼트 재시도·리플레이 교체)
 │   ├── mail_relay.py    # 다중 소스 IMAP → Gmail APPEND 릴레이
 │   ├── naming.py        # IRyShow/VideoRyS 분류, exFAT 안전 파일명, 충돌 회피
 │   ├── summarizer.py    # 민감정보 마스킹 및 제한적 Gemini REST API 에러 요약
 │   └── bot.py           # Discord 슬래시 명령, 능동 알림, 백그라운드 스케줄러
 ├── scripts/
 │   └── run-homedroid.sh # Alpine ash/sh용 시그널 전달·지수 백오프 자동 재시작 래퍼
-├── tests/               # 표준 unittest 기반 62개 테스트 (pytest 호환)
+├── tests/               # 표준 unittest 기반 83개 테스트 (pytest 호환)
 ├── .github/workflows/   # GitHub Actions CI (Python 3.11/3.12, ruff, pytest)
 ├── .env.example
 ├── mail_relay.example.json

@@ -6,7 +6,7 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import discord
 from discord import app_commands
@@ -16,6 +16,7 @@ from .archiver import (
     Archiver,
     collect_system_metrics,
     extract_youtube_video_id,
+    format_cookie_status,
     format_media_info,
     normalize,
     parse_cancel_target,
@@ -24,10 +25,17 @@ from .archiver import (
 )
 from .config import Config
 from .database import ArchiveDB
+from .x_space import (
+    SPACE_STATUS_LABELS,
+    parse_x_space_target,
+    validate_x_account,
+    validate_x_space_url,
+)
 
 if TYPE_CHECKING:
     from .live import LiveManager
     from .mail_relay import MailRelay
+    from .x_space import XSpaceManager
 
 log = logging.getLogger(__name__)
 
@@ -118,6 +126,7 @@ class ArchiveBot(commands.Bot):
         archiver: Archiver,
         live_manager: LiveManager | None = None,
         mail_relay: MailRelay | None = None,
+        x_space_manager: XSpaceManager | None = None,
     ) -> None:
         super().__init__(command_prefix="!", intents=discord.Intents.none())
         self.config = config
@@ -125,11 +134,14 @@ class ArchiveBot(commands.Bot):
         self.archiver = archiver
         self.live_manager = live_manager
         self.mail_relay = mail_relay
+        self.x_space_manager = x_space_manager
         self.archiver.on_alert = self.send_alert
         if self.live_manager is not None:
             self.live_manager.on_alert = self.send_alert
         if self.mail_relay is not None:
             self.mail_relay.on_alert = self.send_alert
+        if self.x_space_manager is not None:
+            self.x_space_manager.on_alert = self.send_alert
         self._bg_tasks: set[asyncio.Task[object]] = set()
 
     def schedule_task(self, coro: object) -> asyncio.Task[object]:
@@ -165,13 +177,18 @@ class ArchiveBot(commands.Bot):
         if self.mail_relay is not None and self.config.mail_relay_enabled:
             self.mail_poll.change_interval(minutes=self.config.mail_poll_interval_minutes)
             self.mail_poll.start()
+        if self.x_space_manager is not None and self.config.enable_x_spaces:
+            self.x_space_poll.start()
 
     async def close(self) -> None:
         self.maintenance.cancel()
         self.live_poll.cancel()
         self.mail_poll.cancel()
+        self.x_space_poll.cancel()
         if self.live_manager is not None:
             await self.live_manager.stop_all()
+        if self.x_space_manager is not None:
+            await self.x_space_manager.stop_all()
         await super().close()
 
     async def on_ready(self) -> None:
@@ -247,6 +264,19 @@ class ArchiveBot(commands.Bot):
     async def before_mail_poll(self) -> None:
         await self.wait_until_ready()
 
+    @tasks.loop(seconds=10)
+    async def x_space_poll(self) -> None:
+        if self.x_space_manager is None:
+            return
+        try:
+            await self.x_space_manager.tick()
+        except Exception:
+            log.exception("X Space polling cycle failed")
+
+    @x_space_poll.before_loop
+    async def before_x_space_poll(self) -> None:
+        await self.wait_until_ready()
+
 
 def create_bot(
     config: Config,
@@ -254,8 +284,16 @@ def create_bot(
     archiver: Archiver,
     live_manager: LiveManager | None = None,
     mail_relay: MailRelay | None = None,
+    x_space_manager: XSpaceManager | None = None,
 ) -> ArchiveBot:
-    bot = ArchiveBot(config, db, archiver, live_manager=live_manager, mail_relay=mail_relay)
+    bot = ArchiveBot(
+        config,
+        db,
+        archiver,
+        live_manager=live_manager,
+        mail_relay=mail_relay,
+        x_space_manager=x_space_manager,
+    )
 
     async def respond(interaction: discord.Interaction, content: str) -> None:
         if interaction.response.is_done():
@@ -283,6 +321,11 @@ def create_bot(
         object.__setattr__(config, "channels", channels)
         object.__setattr__(config, "owner_channels", owner_channels)
 
+    def _save_x_space_targets(urls: tuple[str, ...], accounts: tuple[str, ...]) -> None:
+        db.save_x_space_targets(urls, accounts)
+        object.__setattr__(config, "x_space_urls", urls)
+        object.__setattr__(config, "x_space_accounts", accounts)
+
     @bot.tree.command(name="status", description="서버와 아카이빙 상태를 확인합니다")
     async def status(interaction: discord.Interaction) -> None:
         if not await authorized(interaction):
@@ -301,6 +344,7 @@ def create_bot(
             await interaction.response.defer(ephemeral=True)
         live_text = live_manager.status_summary() if live_manager is not None else "비활성"
         mail_text = mail_relay.status_summary() if mail_relay is not None else "비활성"
+        x_space_text = x_space_manager.status_summary() if x_space_manager is not None else "비활성"
         backup_text = db.get_setting("last_db_backup_result", "미설정" if config.db_backup_dir is None else "기록 없음")
         lines = [
             format_disk_usage("임시 드라이브 여유", config.work_dir),
@@ -312,6 +356,7 @@ def create_bot(
                 f"시딩 {counts.get('seeded', 0)} · 취소 {counts.get('cancelled', 0)}"
             ),
             f"라이브 녹화: {live_text} · 메일 릴레이: {mail_text}",
+            f"X 스페이스: {x_space_text}",
             f"DB 백업: {backup_text}",
         ]
         if metrics:
@@ -612,5 +657,137 @@ def create_bot(
         except Exception as exc:
             log.exception("Failed to update cookie file")
             await interaction.followup.send(f"쿠키 갱신 실패: {type(exc).__name__}", ephemeral=True)
+
+    @bot.tree.command(name="xspace", description="X(트위터) 스페이스 감시 대상을 관리하고 상태를 조회합니다")
+    @app_commands.describe(
+        action="동작 선택 (list: 목록, add: 대상 추가, remove: 대상 제거, status: 상세 상태)",
+        target="추가/제거할 스페이스 URL(https://x.com/i/spaces/...) 또는 계정(@아이디)",
+    )
+    async def xspace(
+        interaction: discord.Interaction,
+        action: Literal["list", "add", "remove", "status"],
+        target: str | None = None,
+    ) -> None:
+        if not await authorized(interaction):
+            return
+        cookie_path = config.x_cookies_file or config.cookies_file
+        if action == "list":
+            enabled_text = "활성" if config.enable_x_spaces else "비활성"
+            lines = [
+                f"X 스페이스: {enabled_text}",
+                f"X 쿠키: {format_cookie_status(cookie_path)}",
+            ]
+            if config.x_space_urls:
+                lines.append("스페이스 URL:")
+                lines.extend(f"- {url}" for url in config.x_space_urls)
+            else:
+                lines.append("스페이스 URL: (없음)")
+            if config.x_space_accounts:
+                lines.append("계정:")
+                lines.extend(f"- @{acc}" for acc in config.x_space_accounts)
+            else:
+                lines.append("계정: (없음)")
+            await respond(interaction, "\n".join(lines))
+            return
+
+        if action == "status":
+            if x_space_manager is not None:
+                await respond(interaction, x_space_manager.detailed_status())
+                return
+            counts = db.x_space_counts_by_status()
+            summary = " · ".join(
+                f"{label} {counts.get(key, 0)}" for key, label in SPACE_STATUS_LABELS.items()
+            )
+            await respond(
+                interaction,
+                "\n".join([
+                    f"X 스페이스: {'활성' if config.enable_x_spaces else '비활성'}",
+                    (
+                        f"감시 대상: URL {len(config.x_space_urls)}건 · "
+                        f"계정 {len(config.x_space_accounts)}건"
+                    ),
+                    f"X 쿠키: {format_cookie_status(cookie_path)}",
+                    f"상태별: {summary}",
+                ]),
+            )
+            return
+
+        if not target or not target.strip():
+            await respond(interaction, "대상 스페이스 URL 또는 계정 아이디(@아이디)를 입력하세요.")
+            return
+
+        urls = list(config.x_space_urls)
+        accounts = [acc.lstrip("@").lower() for acc in config.x_space_accounts]
+
+        if action == "add":
+            try:
+                kind, normalized = parse_x_space_target(target)
+            except ValueError as exc:
+                await respond(interaction, str(exc))
+                return
+            if kind == "url":
+                existing_canon = []
+                for existing_url in urls:
+                    try:
+                        _, canon = validate_x_space_url(existing_url)
+                        existing_canon.append(canon)
+                    except ValueError:
+                        existing_canon.append(existing_url.strip())
+                if normalized in existing_canon:
+                    await respond(interaction, f"이미 등록된 스페이스 URL입니다: {normalized}")
+                    return
+                urls.append(normalized)
+                _save_x_space_targets(tuple(urls), tuple(accounts))
+                space_id, canonical_url = validate_x_space_url(normalized)
+                db.upsert_x_space_waiting(space_id, canonical_url)
+                await respond(interaction, f"X 스페이스 URL을 추가했습니다: {canonical_url}")
+                return
+
+            if normalized in accounts:
+                await respond(interaction, f"이미 등록된 X 계정입니다: @{normalized}")
+                return
+            accounts.append(normalized)
+            _save_x_space_targets(tuple(urls), tuple(accounts))
+            await respond(interaction, f"X 계정을 추가했습니다: @{normalized}")
+            return
+
+        # action == "remove"
+        raw = target.strip()
+        removed_label: str | None = None
+        try:
+            _, canon_url = validate_x_space_url(raw)
+            target_space_id, _ = validate_x_space_url(canon_url)
+        except ValueError:
+            canon_url = ""
+            target_space_id = raw
+
+        new_urls: list[str] = []
+        for item in urls:
+            try:
+                item_id, item_canon = validate_x_space_url(item)
+            except ValueError:
+                item_id, item_canon = "", item.strip()
+            if (canon_url and item_canon == canon_url) or (
+                target_space_id and item_id == target_space_id
+            ) or item.strip() == raw:
+                removed_label = item_canon
+                continue
+            new_urls.append(item)
+
+        if removed_label is not None:
+            _save_x_space_targets(tuple(new_urls), tuple(accounts))
+            await respond(interaction, f"X 스페이스 URL을 제거했습니다: {removed_label}")
+            return
+
+        try:
+            target_handle = validate_x_account(raw)
+        except ValueError:
+            target_handle = raw.lstrip("@").lower()
+        new_accounts = [acc for acc in accounts if acc != target_handle]
+        if len(new_accounts) != len(accounts):
+            _save_x_space_targets(tuple(urls), tuple(new_accounts))
+            await respond(interaction, f"X 계정을 제거했습니다: @{target_handle}")
+            return
+        await respond(interaction, "일치하는 X 스페이스 URL 또는 계정을 찾지 못했습니다.")
 
     return bot
