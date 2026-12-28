@@ -94,6 +94,60 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(str(cfg.mail_relay_config_path).replace("\\", "/"), "/tmp/mail_relay.json")
         self.assertEqual(cfg.mail_poll_interval_minutes, 3)
 
+    def test_x_spaces_options_and_defaults(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            defaults = Config.from_env()
+        self.assertFalse(defaults.enable_x_spaces)
+        self.assertEqual(defaults.x_space_urls, ())
+        self.assertEqual(defaults.x_space_accounts, ())
+        self.assertIsNone(defaults.x_cookies_file)
+        self.assertEqual(defaults.x_space_poll_min_seconds, 30)
+        self.assertEqual(defaults.x_space_poll_max_seconds, 120)
+        self.assertEqual(defaults.x_space_max_concurrent, 2)
+        self.assertEqual(defaults.x_space_live_retries, 5)
+        self.assertEqual(defaults.x_space_live_retry_delay_seconds, 10)
+        self.assertEqual(defaults.x_space_replay_check_minutes, 5)
+        self.assertEqual(defaults.x_space_replay_check_max, 5)
+        self.assertEqual(defaults.x_space_backoff_seconds, 600)
+        self.assertEqual(defaults.x_graphql_user_query_id, "")
+        self.assertEqual(defaults.x_graphql_space_query_id, "")
+
+        env = {
+            "ENABLE_X_SPACES": "true",
+            "X_SPACE_URLS": "https://x.com/i/spaces/1aaaabbbbcccc, https://x.com/i/spaces/1ddddeeeeffff",
+            "X_SPACE_ACCOUNTS": "@host1, host2, @@host3",
+            "X_COOKIES_FILE": "/tmp/x_cookies.txt",
+            "X_SPACE_POLL_MIN_SECONDS": "90",
+            "X_SPACE_POLL_MAX_SECONDS": "40",  # clamped up to poll_min
+            "X_SPACE_MAX_CONCURRENT": "8",  # clamped to 4
+            "X_SPACE_LIVE_RETRIES": "3",
+            "X_SPACE_LIVE_RETRY_DELAY_SECONDS": "15",
+            "X_SPACE_REPLAY_CHECK_MINUTES": "7",
+            "X_SPACE_REPLAY_CHECK_MAX": "4",
+            "X_SPACE_BACKOFF_SECONDS": "10",  # clamped to 60
+            "X_GRAPHQL_USER_QUERY_ID": "USER_QID",
+            "X_GRAPHQL_SPACE_QUERY_ID": "SPACE_QID",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Config.from_env()
+        self.assertTrue(cfg.enable_x_spaces)
+        self.assertEqual(
+            cfg.x_space_urls,
+            ("https://x.com/i/spaces/1aaaabbbbcccc", "https://x.com/i/spaces/1ddddeeeeffff"),
+        )
+        self.assertEqual(cfg.x_space_accounts, ("host1", "host2", "host3"))
+        self.assertEqual(str(cfg.x_cookies_file).replace("\\", "/"), "/tmp/x_cookies.txt")
+        self.assertEqual(cfg.x_space_poll_min_seconds, 90)
+        self.assertEqual(cfg.x_space_poll_max_seconds, 90)
+        self.assertEqual(cfg.x_space_max_concurrent, 4)
+        self.assertEqual(cfg.x_space_live_retries, 3)
+        self.assertEqual(cfg.x_space_live_retry_delay_seconds, 15)
+        self.assertEqual(cfg.x_space_replay_check_minutes, 7)
+        self.assertEqual(cfg.x_space_replay_check_max, 4)
+        self.assertEqual(cfg.x_space_backoff_seconds, 60)
+        self.assertEqual(cfg.x_graphql_user_query_id, "USER_QID")
+        self.assertEqual(cfg.x_graphql_space_query_id, "SPACE_QID")
+
 
 if __name__ == "__main__":
     unittest.main()

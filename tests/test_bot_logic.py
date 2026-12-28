@@ -461,6 +461,80 @@ class BotLogicTests(unittest.TestCase):
         self.assertEqual(legacy_row["resolution"], "1440p")
         self.assertEqual(legacy_row["fps"], 29.97)
 
+    def test_xspace_command_and_status_integration(self) -> None:
+        from home_archive.x_space import XSpaceManager
+
+        cfg = Config(**{**self.config.__dict__, "enable_x_spaces": True})
+        mgr = XSpaceManager(cfg, self.db, self.archiver)
+        bot = self.bot_mod.create_bot(cfg, self.db, self.archiver, x_space_manager=mgr)
+
+        status_cmd = bot.tree.commands["status"]
+        s_ix = _FakeInteraction()
+        with patch("home_archive.bot.shutil.disk_usage", side_effect=OSError("no mount")):
+            asyncio.run(status_cmd(s_ix))
+        self.assertIn("X 스페이스:", s_ix.last_message)
+
+        xspace_cmd = bot.tree.commands["xspace"]
+
+        # Unauthorized user rejected.
+        unauth_ix = _FakeInteraction(user_id=999)
+        asyncio.run(xspace_cmd(unauth_ix, "list"))
+        self.assertIn("권한이 없습니다", unauth_ix.last_message)
+
+        # Add URL & account.
+        add_url_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(add_url_ix, "add", "https://twitter.com/i/spaces/1botSpaceTest1/peek"))
+        self.assertIn("URL을 추가", add_url_ix.last_message)
+        self.assertEqual(cfg.x_space_urls, ("https://x.com/i/spaces/1botSpaceTest1",))
+        self.assertEqual(self.db.get_x_space("1botSpaceTest1")["status"], "waiting")
+
+        # Duplicate URL rejected cleanly.
+        dup_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(dup_ix, "add", "https://x.com/i/spaces/1botSpaceTest1"))
+        self.assertIn("이미 등록된", dup_ix.last_message)
+
+        add_acc_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(add_acc_ix, "add", "@Host_Bot"))
+        self.assertIn("@host_bot", add_acc_ix.last_message)
+        self.assertEqual(cfg.x_space_accounts, ("host_bot",))
+
+        # Invalid target rejected cleanly.
+        bad_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(bad_ix, "add", "https://evil.example/i/spaces/1botSpaceTest1"))
+        self.assertIn("x.com", bad_ix.last_message)
+
+        # Missing target rejected cleanly.
+        missing_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(missing_ix, "add", None))
+        self.assertIn("입력하세요", missing_ix.last_message)
+
+        # List and status show targets & counts without leaking cookie path.
+        list_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(list_ix, "list"))
+        self.assertIn("https://x.com/i/spaces/1botSpaceTest1", list_ix.last_message)
+        self.assertIn("@host_bot", list_ix.last_message)
+
+        st_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(st_ix, "status"))
+        self.assertIn("대기 중 1", st_ix.last_message)
+        self.assertIn("URL 1건 · 계정 1건", st_ix.last_message)
+
+        # Remove URL by bare ID and account by handle.
+        rem_url_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(rem_url_ix, "remove", "1botSpaceTest1"))
+        self.assertIn("URL을 제거", rem_url_ix.last_message)
+        self.assertEqual(cfg.x_space_urls, ())
+
+        rem_acc_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(rem_acc_ix, "remove", "host_bot"))
+        self.assertIn("계정을 제거", rem_acc_ix.last_message)
+        self.assertEqual(cfg.x_space_accounts, ())
+
+        # Removing nonexistent item reports cleanly.
+        rem_missing_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(rem_missing_ix, "remove", "ghost_user"))
+        self.assertIn("찾지 못했습니다", rem_missing_ix.last_message)
+
 
 if __name__ == "__main__":
     unittest.main()

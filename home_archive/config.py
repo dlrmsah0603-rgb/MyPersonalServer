@@ -73,6 +73,20 @@ class Config:
     mail_relay_enabled: bool = False
     mail_relay_config_path: Path | None = None
     mail_poll_interval_minutes: int = 5
+    enable_x_spaces: bool = False
+    x_space_urls: tuple[str, ...] = ()
+    x_space_accounts: tuple[str, ...] = ()
+    x_cookies_file: Path | None = None
+    x_space_poll_min_seconds: int = 30
+    x_space_poll_max_seconds: int = 120
+    x_space_max_concurrent: int = 2
+    x_space_live_retries: int = 5
+    x_space_live_retry_delay_seconds: int = 10
+    x_space_replay_check_minutes: int = 5
+    x_space_replay_check_max: int = 5
+    x_space_backoff_seconds: int = 600
+    x_graphql_user_query_id: str = ""
+    x_graphql_space_query_id: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -82,6 +96,12 @@ class Config:
         db_raw = os.getenv("DATABASE_PATH", "").strip()
         database_path = Path(db_raw).expanduser() if db_raw else default_database_path()
         cookie_value = os.getenv("COOKIES_FILE", "").strip()
+        x_cookies_raw = os.getenv("X_COOKIES_FILE", "").strip()
+        x_poll_min = _int_env("X_SPACE_POLL_MIN_SECONDS", 30, minimum=10)
+        x_poll_max = max(x_poll_min, _int_env("X_SPACE_POLL_MAX_SECONDS", 120, minimum=10))
+        x_accounts = tuple(
+            item.lstrip("@").strip() for item in _csv("X_SPACE_ACCOUNTS") if item.lstrip("@").strip()
+        )
         db_backup_raw = os.getenv("DB_BACKUP_DIR", "").strip()
         mail_cfg_raw = os.getenv("MAIL_RELAY_CONFIG", "").strip()
         min_free_gb = _int_env("MIN_FREE_GB", 20, minimum=1)
@@ -126,4 +146,18 @@ class Config:
             mail_relay_enabled=_bool_env("MAIL_RELAY_ENABLED", False),
             mail_relay_config_path=Path(mail_cfg_raw).expanduser() if mail_cfg_raw else None,
             mail_poll_interval_minutes=_int_env("MAIL_POLL_INTERVAL_MINUTES", 5, minimum=1),
+            enable_x_spaces=_bool_env("ENABLE_X_SPACES", False),
+            x_space_urls=_csv("X_SPACE_URLS"),
+            x_space_accounts=x_accounts,
+            x_cookies_file=Path(x_cookies_raw).expanduser() if x_cookies_raw else None,
+            x_space_poll_min_seconds=x_poll_min,
+            x_space_poll_max_seconds=x_poll_max,
+            x_space_max_concurrent=min(4, _int_env("X_SPACE_MAX_CONCURRENT", 2, minimum=1)),
+            x_space_live_retries=_int_env("X_SPACE_LIVE_RETRIES", 5, minimum=0),
+            x_space_live_retry_delay_seconds=_int_env("X_SPACE_LIVE_RETRY_DELAY_SECONDS", 10, minimum=1),
+            x_space_replay_check_minutes=_int_env("X_SPACE_REPLAY_CHECK_MINUTES", 5, minimum=1),
+            x_space_replay_check_max=_int_env("X_SPACE_REPLAY_CHECK_MAX", 5, minimum=1),
+            x_space_backoff_seconds=_int_env("X_SPACE_BACKOFF_SECONDS", 600, minimum=60),
+            x_graphql_user_query_id=os.getenv("X_GRAPHQL_USER_QUERY_ID", "").strip(),
+            x_graphql_space_query_id=os.getenv("X_GRAPHQL_SPACE_QUERY_ID", "").strip(),
         )
