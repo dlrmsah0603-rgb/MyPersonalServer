@@ -535,6 +535,27 @@ class BotLogicTests(unittest.TestCase):
         asyncio.run(xspace_cmd(rem_missing_ix, "remove", "ghost_user"))
         self.assertIn("찾지 못했습니다", rem_missing_ix.last_message)
 
+        # Download action validates URL and invokes manager.request_download.
+        dl_missing_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(dl_missing_ix, "download", None))
+        self.assertIn("URL", dl_missing_ix.last_message)
+
+        dl_bad_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(dl_bad_ix, "download", "https://evil.example/i/spaces/1botSpaceTest2"))
+        self.assertIn("x.com", dl_bad_ix.last_message)
+
+        dl_ok_ix = _FakeInteraction()
+        called_urls: list[str] = []
+
+        async def fake_request_download(url: str) -> tuple[str, str]:
+            called_urls.append(url)
+            return "started", "X 스페이스 1회 다운로드를 시작했습니다: `1botSpaceTest2`"
+
+        mgr.request_download = fake_request_download  # type: ignore[method-assign]
+        asyncio.run(xspace_cmd(dl_ok_ix, "download", "https://x.com/i/spaces/1botSpaceTest2"))
+        self.assertEqual(called_urls, ["https://x.com/i/spaces/1botSpaceTest2"])
+        self.assertIn("1회 다운로드", dl_ok_ix.last_message)
+
 
 if __name__ == "__main__":
     unittest.main()

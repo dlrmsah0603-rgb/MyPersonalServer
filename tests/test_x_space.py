@@ -709,6 +709,55 @@ class XSpaceManagerTests(unittest.TestCase):
         proc = asyncio.run(run_stop())
         self.assertTrue(proc.terminated or bool(proc.signals))
 
+    def test_request_download_one_shot_even_when_disabled(self) -> None:
+        sid = "1oneShotDl001"
+        url = f"https://x.com/i/spaces/{sid}"
+        self.manager.config = Config(**{**self.config.__dict__, "enable_x_spaces": False})
+        work_spaces = self.work_dir / "x_spaces"
+
+        def fake_run(cmd: list[str], *, timeout: int | None = None):
+            if "--dump-single-json" in cmd:
+                return _completed(
+                    cmd,
+                    stdout=json.dumps({
+                        "live_status": "was_live",
+                        "title": "Ended Replay",
+                        "formats": [{"ext": "m4a"}],
+                    }),
+                )
+            if cmd[0] == "ffprobe":
+                return _completed(
+                    cmd,
+                    stdout=json.dumps({
+                        "format": {"duration": "30.0"},
+                        "streams": [{"codec_type": "audio", "duration": "30.0"}],
+                    }),
+                )
+            work_spaces.mkdir(parents=True, exist_ok=True)
+            (work_spaces / f"space_{sid}_replay.m4a").write_bytes(b"ended-replay-audio")
+            return _completed(cmd, returncode=0)
+
+        self.manager._run_cmd = fake_run  # type: ignore[method-assign]
+
+        async def run_flow() -> tuple[tuple[str, str], tuple[str, str]]:
+            res1 = await self.manager.request_download(f"https://twitter.com/i/spaces/{sid}/peek")
+            await self.manager.wait_for_tasks()
+            res2 = await self.manager.request_download(url)
+            return res1, res2
+
+        (status1, msg1), (status2, msg2) = asyncio.run(run_flow())
+        self.assertEqual(status1, "started")
+        self.assertIn("1회 다운로드", msg1)
+        self.assertEqual(status2, "already_completed")
+        self.assertIn("이미 완료", msg2)
+        self.assertEqual(self.manager.config.x_space_urls, ())
+        archived = self.archive_dir / "x_spaces" / f"space_{sid}.m4a"
+        self.assertTrue(archived.is_file())
+        self.assertEqual(archived.read_bytes(), b"ended-replay-audio")
+        row = self.db.get_x_space(sid)
+        assert row is not None
+        self.assertEqual(row["status"], "replaced")
+
 
 if __name__ == "__main__":
     unittest.main()
