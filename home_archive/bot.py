@@ -660,12 +660,12 @@ def create_bot(
 
     @bot.tree.command(name="xspace", description="X(트위터) 스페이스 감시 대상을 관리하고 상태를 조회합니다")
     @app_commands.describe(
-        action="동작 선택 (list: 목록, add: 대상 추가, remove: 대상 제거, status: 상세 상태, download: 1회 다운로드)",
-        target="스페이스 URL(https://x.com/i/spaces/...) 또는 계정(@아이디)",
+        action="동작 선택 (list: 목록, add: 대상 추가, remove: 대상 제거, status: 상세 상태, download: 1회 다운로드, cancel: 작업 취소)",
+        target="스페이스 URL(https://x.com/i/spaces/...), ID, 계정(@아이디), 또는 취소 시 all",
     )
     async def xspace(
         interaction: discord.Interaction,
-        action: Literal["list", "add", "remove", "status", "download"],
+        action: Literal["list", "add", "remove", "status", "download", "cancel"],
         target: str | None = None,
     ) -> None:
         if not await authorized(interaction):
@@ -727,6 +727,21 @@ def create_bot(
             await interaction.response.defer(ephemeral=True)
             _, message = await x_space_manager.request_download(target)
             await interaction.followup.send(message, ephemeral=True)
+            return
+
+        if action == "cancel":
+            if not target or not target.strip():
+                await respond(interaction, "취소할 스페이스 URL, 스페이스 ID, 또는 'all'을 입력하세요.")
+                return
+            if x_space_manager is None:
+                await respond(interaction, "X 스페이스 매니저가 초기화되지 않았습니다.")
+                return
+            try:
+                _, message = await x_space_manager.cancel(target)
+            except ValueError as exc:
+                await respond(interaction, str(exc))
+                return
+            await respond(interaction, message)
             return
 
         if not target or not target.strip():

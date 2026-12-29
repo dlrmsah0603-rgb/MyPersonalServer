@@ -3,7 +3,7 @@
 [![CI](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml/badge.svg)](https://github.com/dlrmsah0603-rgb/MyPersonalServer/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Homedroid%20%2F%20Alpine%20Linux-0D597F?logo=alpinelinux&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-84%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-86%20passing-brightgreen)
 
 **안드로이드 공기계(갤럭시 Z 폴드3 기준) + Homedroid(Alpine Linux)**에서 24시간 저전력으로 구동하는 개인 홈서버입니다.  
 YouTube VOD·라이브 아카이빙, X(트위터) 스페이스 2단계 아카이빙, 다중 소스 메일 릴레이(네이버·보조 Gmail → 메인 Gmail), Discord 원격 상태 점검·제어를 하나의 경량 Python 서비스로 제공합니다.
@@ -174,7 +174,7 @@ tail -f ~/home-archive.log
 | 명령어 | 설명 |
 | --- | --- |
 | `/status` | 임시·보관 디스크 여유, 작업 상태별 건수, 라이브·메일 릴레이·X 스페이스 상태, DB 백업, RAM/CPU/배터리, 쿠키·`yt-dlp` 상태 조회 |
-| `/xspace <action> [target]` | X 스페이스 감시 대상 관리·상태 조회 및 1회 다운로드 (`list`, `add`, `remove`, `status`, `download`) |
+| `/xspace <action> [target]` | X 스페이스 감시 대상 관리·상태 조회·1회 다운로드·취소 (`list`, `add`, `remove`, `status`, `download`, `cancel`) |
 | `/download <url> [force]` | YouTube URL 수동 대기열 추가 및 즉시 처리 예약 (`force: true` 시 완료 영상 재다운로드) |
 | `/queue` | 현재 다운로드·라이브 녹화 중이거나 대기·예정 중인 영상 목록 조회 |
 | `/cancel <target>` | YouTube URL, 11자리 영상 ID 또는 `all`로 다운로드·대기·라이브 녹화·예정 감시 취소 |

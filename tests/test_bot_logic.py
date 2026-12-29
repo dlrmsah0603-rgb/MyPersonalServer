@@ -556,6 +556,21 @@ class BotLogicTests(unittest.TestCase):
         self.assertEqual(called_urls, ["https://x.com/i/spaces/1botSpaceTest2"])
         self.assertIn("1회 다운로드", dl_ok_ix.last_message)
 
+        # Cancel action validates target and cancels DB checking_replay row.
+        c_missing_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(c_missing_ix, "cancel", None))
+        self.assertIn("all", c_missing_ix.last_message)
+
+        self.db.mark_x_space_checking_replay(
+            "1botCancel001",
+            url="https://x.com/i/spaces/1botCancel001",
+            title="Cancel Me",
+        )
+        c_ok_ix = _FakeInteraction()
+        asyncio.run(xspace_cmd(c_ok_ix, "cancel", "all"))
+        self.assertIn("전체 취소 완료", c_ok_ix.last_message)
+        self.assertEqual(self.db.get_x_space("1botCancel001")["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

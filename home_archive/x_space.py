@@ -437,6 +437,7 @@ class XSpaceManager:
 
         self.active_recordings: dict[str, ActiveSpaceRecording] = {}
         self.active_replay_tasks: dict[str, asyncio.Task[None]] = {}
+        self._cancelled_ids: set[str] = set()
         self._next_check_at: dict[str, float] = {}
         self._user_id_cache: dict[str, str] = {}
         self._backoff_until: float = 0.0
@@ -1167,7 +1168,7 @@ class XSpaceManager:
 
             max_retries = self.config.x_space_live_retries
             for attempt in range(max_retries + 1):
-                if self._stop_requested:
+                if self._stop_requested or rec.space_id in self._cancelled_ids:
                     break
                 rec.attempt = attempt
                 seg_num = attempt + 1
@@ -1184,6 +1185,9 @@ class XSpaceManager:
                 stderr = await self._read_process_with_progress(rec, proc)
                 rec.process = None
                 err_text = (stderr or b"").decode("utf-8", errors="replace").strip()
+
+                if rec.space_id in self._cancelled_ids:
+                    break
 
                 candidate = self._find_segment_candidate(output_stem)
                 if candidate is not None:
@@ -1215,7 +1219,7 @@ class XSpaceManager:
                 if err_text and is_x_auth_error(err_text):
                     await self._enter_backoff(time.time(), f"X 인증/쿠키 오류: {err_text[:160]}")
                     break
-                if self._stop_requested:
+                if self._stop_requested or rec.space_id in self._cancelled_ids:
                     break
                 if attempt >= max_retries:
                     break
@@ -1237,6 +1241,11 @@ class XSpaceManager:
                     continue
                 log.info("[XSpace][라이브 녹화 중] %s 방송 종료 감지 (상태: %s)", rec.space_id, status)
                 break
+
+            if rec.space_id in self._cancelled_ids:
+                self.db.mark_x_space_failed(rec.space_id, "사용자 취소", title=rec.title)
+                log.info("[XSpace][실패] %s (%s): 사용자 취소", rec.title, rec.space_id)
+                return
 
             merged = await asyncio.to_thread(self._concat_segments, rec.space_id, segments, live_file)
             if merged is None:
@@ -1289,6 +1298,7 @@ class XSpaceManager:
             log.exception("[XSpace][실패] %s 라이브 처리 오류", rec.space_id)
             await self._notify(f"X 스페이스 실패: {rec.title} (`{rec.space_id}`) — {message[:180]}")
         finally:
+            self._cancelled_ids.discard(rec.space_id)
             self.active_recordings.pop(rec.space_id, None)
 
     async def poll_replay_checks(self, *, now: float | None = None) -> int:
@@ -1333,7 +1343,13 @@ class XSpaceManager:
             next_replay_check_at=_utc_timestamp_from_epoch(current),
             error=None,
         )
-        task = asyncio.create_task(self._run_replay_check(space_id, now=current))
+        task = asyncio.create_task(
+            self._run_replay_check(
+                space_id,
+                now=current,
+                one_shot=not self.config.enable_x_spaces,
+            )
+        )
         self.active_replay_tasks[space_id] = task
         task.add_done_callback(lambda _, sid=space_id: self.active_replay_tasks.pop(sid, None))
         log.info("[XSpace][리플레이 확인 중] %s (%s) 수동 1회 다운로드 시작", title, space_id)
@@ -1344,6 +1360,89 @@ class XSpaceManager:
                 f"완료 시 `x_spaces/space_{space_id}.m4a`로 보관됩니다."
             ),
         )
+
+    async def cancel(self, target: str) -> tuple[str, str]:
+        """Cancel an active or pending X Space recording/replay job (or 'all')."""
+        raw = target.strip()
+        if not raw:
+            raise ValueError("취소할 스페이스 URL, 스페이스 ID, 또는 'all'을 입력하세요.")
+
+        if raw.casefold() == "all":
+            live_count = 0
+            for space_id, rec in list(self.active_recordings.items()):
+                self._cancelled_ids.add(space_id)
+                if rec.process is not None:
+                    self._signal_process(rec.process)
+                self.db.mark_x_space_failed(space_id, "사용자 취소", title=rec.title)
+                live_count += 1
+
+            replay_task_count = 0
+            for space_id, task in list(self.active_replay_tasks.items()):
+                task.cancel()
+                self._cleanup_space_work_files(space_id, include_live=False)
+                self.db.mark_x_space_failed(space_id, "사용자 취소")
+                replay_task_count += 1
+
+            db_rows = self.db.list_x_spaces(statuses=("checking_replay", "recording"), limit=200)
+            db_count = 0
+            for row in db_rows:
+                space_id = str(row["space_id"])
+                self._cleanup_space_work_files(space_id, include_live=False)
+                self.db.mark_x_space_failed(space_id, "사용자 취소")
+                db_count += 1
+
+            total = live_count + replay_task_count + db_count
+            if total == 0:
+                return "not_found", "취소할 진행 중·리플레이 확인 중인 X 스페이스 작업이 없습니다."
+            log.info(
+                "[XSpace][실패] 사용자 전체 취소 — 라이브 %d건 · 리플레이 태스크 %d건 · 대기 정리 %d건",
+                live_count,
+                replay_task_count,
+                db_count,
+            )
+            return (
+                "cancelled_all",
+                (
+                    f"X 스페이스 작업 전체 취소 완료 — 라이브 중단 {live_count}건 · "
+                    f"리플레이 중단 {replay_task_count + db_count}건"
+                ),
+            )
+
+        if raw.startswith(("http://", "https://")):
+            space_id, _ = validate_x_space_url(raw)
+        elif _SPACE_ID_RE.fullmatch(raw):
+            space_id = raw
+        else:
+            raise ValueError("취소할 스페이스 URL(https://x.com/i/spaces/...), 스페이스 ID, 또는 'all'을 입력하세요.")
+
+        if space_id in self.active_recordings:
+            rec = self.active_recordings[space_id]
+            self._cancelled_ids.add(space_id)
+            if rec.process is not None:
+                self._signal_process(rec.process)
+            self.db.mark_x_space_failed(space_id, "사용자 취소", title=rec.title)
+            log.info("[XSpace][실패] %s 라이브 녹화 사용자 취소", space_id)
+            return "cancelled_live", f"진행 중인 X 스페이스 라이브 녹화를 취소했습니다: `{space_id}`"
+
+        if space_id in self.active_replay_tasks:
+            task = self.active_replay_tasks.pop(space_id)
+            task.cancel()
+            self._cleanup_space_work_files(space_id, include_live=False)
+            self.db.mark_x_space_failed(space_id, "사용자 취소")
+            log.info("[XSpace][실패] %s 리플레이 다운로드 사용자 취소", space_id)
+            return "cancelled_replay", f"진행 중인 X 스페이스 리플레이 확인/다운로드를 취소했습니다: `{space_id}`"
+
+        row = self.db.get_x_space(space_id)
+        if row is not None:
+            status = str(row["status"])
+            if status in {"checking_replay", "recording", "waiting"}:
+                self._cleanup_space_work_files(space_id, include_live=False)
+                self.db.mark_x_space_failed(space_id, "사용자 취소")
+                log.info("[XSpace][실패] %s (%s) 사용자 취소", space_id, status)
+                return "cancelled_db", f"X 스페이스 작업을 취소했습니다: `{space_id}` (이전 상태: {SPACE_STATUS_LABELS.get(status, status)})"
+            if status in {"replaced", "finalized_live"}:
+                return "already_completed", f"이미 완료된 스페이스는 취소할 수 없습니다: `{space_id}`"
+        return "not_found", f"진행 중이거나 리플레이 확인 중인 스페이스에서 `{space_id}`를 찾지 못했습니다."
 
     async def _download_replay(self, space_id: str, url: str) -> tuple[Path | None, str]:
         self.work_spaces_dir.mkdir(parents=True, exist_ok=True)
@@ -1385,7 +1484,13 @@ class XSpaceManager:
             return None, "리플레이 m4a remux 실패"
         return remuxed, ""
 
-    async def _run_replay_check(self, space_id: str, *, now: float | None = None) -> None:
+    async def _run_replay_check(
+        self,
+        space_id: str,
+        *,
+        now: float | None = None,
+        one_shot: bool = False,
+    ) -> None:
         current = time.time() if now is None else now
         row = self.db.get_x_space(space_id)
         if row is None or str(row["status"]) != "checking_replay":
@@ -1397,7 +1502,7 @@ class XSpaceManager:
         live_path = Path(str(live_path_raw)) if live_path_raw else None
         prev_attempts = int(row.get("replay_attempts") or 0)
         attempt = prev_attempts + 1
-        max_attempts = self.config.x_space_replay_check_max
+        max_attempts = 1 if one_shot else self.config.x_space_replay_check_max
 
         log.info(
             "[XSpace][리플레이 확인 중] %s (%s) 확인 (%d/%d)",
@@ -1411,6 +1516,12 @@ class XSpaceManager:
             status, meta = await asyncio.to_thread(self._probe_space_status, url)
         except XSpaceBackoffError as exc:
             await self._enter_backoff(current, str(exc))
+            if one_shot:
+                err_text = str(exc)[:300]
+                self.db.mark_x_space_failed(space_id, err_text, title=title)
+                log.error("[XSpace][실패] %s (%s): %s", title, space_id, err_text)
+                await self._notify(f"X 스페이스 실패: {title} (`{space_id}`) — {err_text[:180]}")
+                return
             next_check = _utc_timestamp_from_epoch(current + self.config.x_space_backoff_seconds)
             self.db.mark_x_space_checking_replay(
                 space_id,
@@ -1431,6 +1542,12 @@ class XSpaceManager:
                 replay_file, dl_err = await self._download_replay(space_id, url)
             except XSpaceBackoffError as exc:
                 await self._enter_backoff(current, str(exc))
+                if one_shot:
+                    err_text = str(exc)[:300]
+                    self.db.mark_x_space_failed(space_id, err_text, title=title)
+                    log.error("[XSpace][실패] %s (%s): %s", title, space_id, err_text)
+                    await self._notify(f"X 스페이스 실패: {title} (`{space_id}`) — {err_text[:180]}")
+                    return
                 next_check = _utc_timestamp_from_epoch(current + self.config.x_space_backoff_seconds)
                 self.db.mark_x_space_checking_replay(
                     space_id,
@@ -1577,10 +1694,10 @@ class XSpaceManager:
             return
 
         err_msg = error_msg or "리플레이 미생성 및 라이브 녹화본 없음"
-        self.db.mark_x_space_failed(space_id, "리플레이 미생성 및 라이브 녹화본 없음", title=title)
-        self.last_error = f"X 스페이스 실패: {title}"
+        self.db.mark_x_space_failed(space_id, err_msg[:300], title=title)
+        self.last_error = f"X 스페이스 실패: {title} ({err_msg[:120]})"
         log.error("[XSpace][실패] %s (%s): %s", title, space_id, err_msg)
-        await self._notify(f"X 스페이스 실패: {title} (`{space_id}`) — 리플레이 미생성 및 라이브 녹화본 없음")
+        await self._notify(f"X 스페이스 실패: {title} (`{space_id}`) — {err_msg[:180]}")
 
     async def wait_for_tasks(self) -> None:
         while self.active_recordings or self.active_replay_tasks:
@@ -1674,15 +1791,23 @@ class XSpaceManager:
                 )
         replay_rows = self.db.list_x_spaces(statuses=("checking_replay",), limit=10)
         for row in replay_rows:
+            sid = str(row["space_id"])
             next_at = row.get("next_replay_check_at") or "즉시"
-            lines.append(
-                f"[리플레이 확인 중] {row.get('title') or row['space_id']} (`{row['space_id']}`) — "
-                f"{row.get('replay_attempts', 0)}/{self.config.x_space_replay_check_max} (다음: {next_at} UTC)"
+            run_state = "실행 중" if sid in self.active_replay_tasks else f"다음: {next_at} UTC"
+            line = (
+                f"[리플레이 확인 중] {row.get('title') or sid} (`{sid}`) — "
+                f"{row.get('replay_attempts', 0)}/{self.config.x_space_replay_check_max} ({run_state})"
             )
+            if row.get("error"):
+                line += f" · 사유: {str(row['error'])[:120]}"
+            lines.append(line)
         recent_rows = self.db.list_x_spaces(limit=5)
         for row in recent_rows:
             label = SPACE_STATUS_LABELS.get(str(row["status"]), str(row["status"]))
-            lines.append(f"최근: [{label}] {row.get('title') or row['space_id']} (`{row['space_id']}`)")
+            line = f"최근: [{label}] {row.get('title') or row['space_id']} (`{row['space_id']}`)"
+            if row["status"] == "failed" and row.get("error"):
+                line += f" — {str(row['error'])[:100]}"
+            lines.append(line)
         if self.last_error:
             lines.append(f"최근 오류: {self.last_error}")
         return "\n".join(lines)
