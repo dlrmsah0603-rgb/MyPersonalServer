@@ -758,6 +758,78 @@ class XSpaceManagerTests(unittest.TestCase):
         assert row is not None
         self.assertEqual(row["status"], "replaced")
 
+    def test_one_shot_download_failure_marks_failed_immediately_when_disabled(self) -> None:
+        sid = "1oneShotFail1"
+        url = f"https://x.com/i/spaces/{sid}"
+        self.manager.config = Config(**{**self.config.__dict__, "enable_x_spaces": False})
+
+        def fake_run(cmd: list[str], *, timeout: int | None = None):
+            return _completed(cmd, stdout=json.dumps({"live_status": "post_live", "title": "No Replay"}))
+
+        self.manager._run_cmd = fake_run  # type: ignore[method-assign]
+
+        async def run_flow() -> None:
+            status, _ = await self.manager.request_download(url)
+            self.assertEqual(status, "started")
+            await self.manager.wait_for_tasks()
+
+        asyncio.run(run_flow())
+        row = self.db.get_x_space(sid)
+        assert row is not None
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("리플레이 미생성", str(row["error"]))
+        self.assertTrue(any("실패" in msg and "리플레이 미생성" in msg for msg in self.alerts))
+        self.assertIn("리플레이 미생성", self.manager.detailed_status())
+
+    def test_cancel_single_and_all_and_detailed_status_shows_error(self) -> None:
+        sid1 = "1cancelSpace1"
+        sid2 = "1cancelSpace2"
+        work_spaces = self.work_dir / "x_spaces"
+        work_spaces.mkdir(parents=True, exist_ok=True)
+        replay_tmp = work_spaces / f"space_{sid1}_replay.m4a.part"
+        replay_tmp.write_bytes(b"partial")
+
+        self.db.mark_x_space_checking_replay(
+            sid1,
+            url=f"https://x.com/i/spaces/{sid1}",
+            title="Stuck 1",
+            replay_attempts=2,
+            next_replay_check_at="2099-01-01 00:00:00",
+            error="리플레이 미생성 (상태: ended)",
+        )
+        self.db.mark_x_space_checking_replay(
+            sid2,
+            url=f"https://x.com/i/spaces/{sid2}",
+            title="Stuck 2",
+            replay_attempts=1,
+            next_replay_check_at="2099-01-01 00:00:00",
+            error="다운로드 타임아웃",
+        )
+
+        status_text = self.manager.detailed_status()
+        self.assertIn("사유: 리플레이 미생성 (상태: ended)", status_text)
+        self.assertIn("사유: 다운로드 타임아웃", status_text)
+
+        res1, msg1 = asyncio.run(self.manager.cancel(f"https://x.com/i/spaces/{sid1}"))
+        self.assertEqual(res1, "cancelled_db")
+        self.assertIn(sid1, msg1)
+        self.assertFalse(replay_tmp.exists())
+        row1 = self.db.get_x_space(sid1)
+        assert row1 is not None
+        self.assertEqual(row1["status"], "failed")
+        self.assertEqual(row1["error"], "사용자 취소")
+
+        res_all, msg_all = asyncio.run(self.manager.cancel("all"))
+        self.assertEqual(res_all, "cancelled_all")
+        self.assertIn("리플레이 중단 1건", msg_all)
+        row2 = self.db.get_x_space(sid2)
+        assert row2 is not None
+        self.assertEqual(row2["status"], "failed")
+
+        # Cancelling again when nothing is active reports not_found.
+        res_empty, _ = asyncio.run(self.manager.cancel("all"))
+        self.assertEqual(res_empty, "not_found")
+
 
 if __name__ == "__main__":
     unittest.main()
