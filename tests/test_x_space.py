@@ -514,11 +514,17 @@ class XSpaceManagerTests(unittest.TestCase):
                         }),
                     )
                 raise AssertionError(f"Unexpected ffprobe target: {target}")
-            # yt-dlp replay download
-            (work_spaces / f"space_{sid}_replay.m4a").write_bytes(b"replay-audio")
-            return _completed(cmd, returncode=0)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        async def fake_spawn(cmd: list[str]):
+            async def on_comm():
+                (work_spaces / f"space_{sid}_replay.m4a").write_bytes(b"replay-audio")
+                return b"", b""
+
+            return _FakeProcess(on_comm, returncode=0)
 
         self.manager._run_cmd = fake_run  # type: ignore[method-assign]
+        self.manager._spawn_process = fake_spawn  # type: ignore[method-assign]
 
         async def run_flow() -> None:
             started = await self.manager.poll_replay_checks(now=1_700_000_000.0)
@@ -569,10 +575,17 @@ class XSpaceManagerTests(unittest.TestCase):
                     cmd,
                     stdout=json.dumps({"format": {"duration": "0"}, "streams": [{"codec_type": "audio"}]}),
                 )
-            (work_spaces / f"space_{sid}_replay.m4a").write_bytes(b"corrupt")
-            return _completed(cmd, returncode=0)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        async def fake_spawn(cmd: list[str]):
+            async def on_comm():
+                (work_spaces / f"space_{sid}_replay.m4a").write_bytes(b"corrupt")
+                return b"", b""
+
+            return _FakeProcess(on_comm, returncode=0)
 
         self.manager._run_cmd = fake_run  # type: ignore[method-assign]
+        self.manager._spawn_process = fake_spawn  # type: ignore[method-assign]
 
         async def run_flow() -> None:
             # Attempt 1 fails integrity check -> live preserved, replay temp removed, stays checking_replay.
@@ -733,11 +746,18 @@ class XSpaceManagerTests(unittest.TestCase):
                         "streams": [{"codec_type": "audio", "duration": "30.0"}],
                     }),
                 )
-            work_spaces.mkdir(parents=True, exist_ok=True)
-            (work_spaces / f"space_{sid}_replay.m4a").write_bytes(b"ended-replay-audio")
-            return _completed(cmd, returncode=0)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        async def fake_spawn(cmd: list[str]):
+            async def on_comm():
+                work_spaces.mkdir(parents=True, exist_ok=True)
+                (work_spaces / f"space_{sid}_replay.m4a").write_bytes(b"ended-replay-audio")
+                return b"", b""
+
+            return _FakeProcess(on_comm, returncode=0)
 
         self.manager._run_cmd = fake_run  # type: ignore[method-assign]
+        self.manager._spawn_process = fake_spawn  # type: ignore[method-assign]
 
         async def run_flow() -> tuple[tuple[str, str], tuple[str, str]]:
             res1 = await self.manager.request_download(f"https://twitter.com/i/spaces/{sid}/peek")
@@ -829,6 +849,92 @@ class XSpaceManagerTests(unittest.TestCase):
         # Cancelling again when nothing is active reports not_found.
         res_empty, _ = asyncio.run(self.manager.cancel("all"))
         self.assertEqual(res_empty, "not_found")
+
+    def test_cancel_replay_waits_for_subprocess_exit_before_cleanup(self) -> None:
+        sid = "1replayRace01"
+        url = f"https://x.com/i/spaces/{sid}"
+        work_spaces = self.work_dir / "x_spaces"
+        work_spaces.mkdir(parents=True, exist_ok=True)
+        live_file = work_spaces / f"space_{sid}_live.m4a"
+        live_file.write_bytes(b"keep-live-audio")
+
+        self.db.mark_x_space_checking_replay(
+            sid,
+            url=url,
+            title="Racing Replay",
+            live_path=str(live_file),
+            replay_attempts=0,
+            next_replay_check_at="2000-01-01 00:00:00",
+        )
+
+        events: list[str] = []
+        orig_cleanup = self.manager._cleanup_space_work_files
+
+        def tracked_cleanup(space_id: str, *, include_live: bool) -> None:
+            events.append("cleanup")
+            orig_cleanup(space_id, include_live=include_live)
+
+        self.manager._cleanup_space_work_files = tracked_cleanup  # type: ignore[method-assign]
+
+        def fake_run(cmd: list[str], *, timeout: int | None = None):
+            return _completed(
+                cmd,
+                stdout=json.dumps({
+                    "live_status": "was_live",
+                    "title": "Racing Replay",
+                    "formats": [{"ext": "m4a"}],
+                }),
+            )
+
+        self.manager._run_cmd = fake_run  # type: ignore[method-assign]
+
+        async def run_flow() -> tuple[str, str]:
+            proc_started = asyncio.Event()
+            release_proc = asyncio.Event()
+
+            class _SignaledProcess(_FakeProcess):
+                def send_signal(self, sig: object) -> None:
+                    events.append("signaled")
+                    super().send_signal(sig)
+                    release_proc.set()
+
+                def terminate(self) -> None:
+                    events.append("signaled")
+                    super().terminate()
+                    release_proc.set()
+
+                def kill(self) -> None:
+                    events.append("killed")
+                    super().kill()
+                    release_proc.set()
+
+            async def fake_spawn(cmd: list[str]):
+                async def on_comm():
+                    proc_started.set()
+                    await release_proc.wait()
+                    # Simulate a late write while shutting down before exit completes.
+                    (work_spaces / f"space_{sid}_replay.m4a.part").write_bytes(b"late-chunk")
+                    events.append("exited")
+                    return b"", b""
+
+                return _SignaledProcess(on_comm, returncode=130)
+
+            self.manager._spawn_process = fake_spawn  # type: ignore[method-assign]
+            await self.manager.poll_replay_checks(now=1_700_000_000.0)
+            await asyncio.wait_for(proc_started.wait(), timeout=2.0)
+            return await self.manager.cancel(sid)
+
+        res, _ = asyncio.run(run_flow())
+        self.assertEqual(res, "cancelled_replay")
+        self.assertEqual(events, ["signaled", "exited", "cleanup"])
+        self.assertEqual(list(work_spaces.glob(f"space_{sid}_replay*")), [])
+        self.assertTrue(live_file.is_file())
+        row = self.db.get_x_space(sid)
+        assert row is not None
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["error"], "사용자 취소")
+        self.assertEqual(self.manager.active_replay_processes, {})
+        self.assertEqual(self.manager.active_replay_tasks, {})
 
 
 if __name__ == "__main__":

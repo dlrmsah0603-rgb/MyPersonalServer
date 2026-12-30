@@ -437,6 +437,7 @@ class XSpaceManager:
 
         self.active_recordings: dict[str, ActiveSpaceRecording] = {}
         self.active_replay_tasks: dict[str, asyncio.Task[None]] = {}
+        self.active_replay_processes: dict[str, Any] = {}
         self._cancelled_ids: set[str] = set()
         self._next_check_at: dict[str, float] = {}
         self._user_id_cache: dict[str, str] = {}
@@ -499,6 +500,21 @@ class XSpaceManager:
                 proc.terminate()
         except (ProcessLookupError, OSError):
             pass
+
+    @staticmethod
+    def _kill_process(proc: Any) -> None:
+        if getattr(proc, "returncode", None) is not None:
+            return
+        if os.name == "posix" and hasattr(proc, "pid"):
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                return
+            except (ProcessLookupError, PermissionError, OSError, AttributeError):
+                pass
+        try:
+            proc.kill()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[XSpace] 프로세스 강제 종료 실패: %s", exc)
 
     async def _notify(self, message: str) -> None:
         if not self.on_alert:
@@ -1361,6 +1377,37 @@ class XSpaceManager:
             ),
         )
 
+    async def _terminate_replay_task(
+        self,
+        space_id: str,
+        task: asyncio.Task[None],
+        *,
+        timeout: float = 5.0,
+    ) -> None:
+        self._cancelled_ids.add(space_id)
+        proc = self.active_replay_processes.get(space_id)
+        if proc is not None:
+            self._signal_process(proc)
+        else:
+            task.cancel()
+
+        _, pending = await asyncio.wait({task}, timeout=timeout)
+        if pending:
+            proc = self.active_replay_processes.get(space_id)
+            if proc is not None:
+                self._kill_process(proc)
+            if not task.done():
+                _, pending = await asyncio.wait({task}, timeout=2.0)
+        if pending:
+            task.cancel()
+            await asyncio.wait({task}, timeout=2.0)
+
+        self.active_replay_tasks.pop(space_id, None)
+        self.active_replay_processes.pop(space_id, None)
+        self._cleanup_space_work_files(space_id, include_live=False)
+        self.db.mark_x_space_failed(space_id, "사용자 취소")
+        self._cancelled_ids.discard(space_id)
+
     async def cancel(self, target: str) -> tuple[str, str]:
         """Cancel an active or pending X Space recording/replay job (or 'all')."""
         raw = target.strip()
@@ -1368,25 +1415,41 @@ class XSpaceManager:
             raise ValueError("취소할 스페이스 URL, 스페이스 ID, 또는 'all'을 입력하세요.")
 
         if raw.casefold() == "all":
+            handled_ids: set[str] = set()
             live_count = 0
+            rec_tasks: list[asyncio.Task[None]] = []
             for space_id, rec in list(self.active_recordings.items()):
+                handled_ids.add(space_id)
                 self._cancelled_ids.add(space_id)
                 if rec.process is not None:
                     self._signal_process(rec.process)
+                if rec.task is not None:
+                    rec_tasks.append(rec.task)
                 self.db.mark_x_space_failed(space_id, "사용자 취소", title=rec.title)
                 live_count += 1
 
+            replay_items = list(self.active_replay_tasks.items())
             replay_task_count = 0
-            for space_id, task in list(self.active_replay_tasks.items()):
-                task.cancel()
-                self._cleanup_space_work_files(space_id, include_live=False)
-                self.db.mark_x_space_failed(space_id, "사용자 취소")
+            for space_id, task in replay_items:
+                handled_ids.add(space_id)
+                await self._terminate_replay_task(space_id, task)
                 replay_task_count += 1
+
+            if rec_tasks:
+                _, pending = await asyncio.wait(rec_tasks, timeout=5.0)
+                if pending:
+                    for space_id in list(self.active_recordings):
+                        proc = self.active_recordings[space_id].process
+                        if proc is not None:
+                            self._kill_process(proc)
+                    await asyncio.wait(pending, timeout=2.0)
 
             db_rows = self.db.list_x_spaces(statuses=("checking_replay", "recording"), limit=200)
             db_count = 0
             for row in db_rows:
                 space_id = str(row["space_id"])
+                if space_id in handled_ids:
+                    continue
                 self._cleanup_space_work_files(space_id, include_live=False)
                 self.db.mark_x_space_failed(space_id, "사용자 취소")
                 db_count += 1
@@ -1425,10 +1488,8 @@ class XSpaceManager:
             return "cancelled_live", f"진행 중인 X 스페이스 라이브 녹화를 취소했습니다: `{space_id}`"
 
         if space_id in self.active_replay_tasks:
-            task = self.active_replay_tasks.pop(space_id)
-            task.cancel()
-            self._cleanup_space_work_files(space_id, include_live=False)
-            self.db.mark_x_space_failed(space_id, "사용자 취소")
+            task = self.active_replay_tasks[space_id]
+            await self._terminate_replay_task(space_id, task)
             log.info("[XSpace][실패] %s 리플레이 다운로드 사용자 취소", space_id)
             return "cancelled_replay", f"진행 중인 X 스페이스 리플레이 확인/다운로드를 취소했습니다: `{space_id}`"
 
@@ -1444,12 +1505,47 @@ class XSpaceManager:
                 return "already_completed", f"이미 완료된 스페이스는 취소할 수 없습니다: `{space_id}`"
         return "not_found", f"진행 중이거나 리플레이 확인 중인 스페이스에서 `{space_id}`를 찾지 못했습니다."
 
+    @staticmethod
+    async def _drain_subprocess_stderr(proc: Any) -> bytes:
+        stderr_stream = getattr(proc, "stderr", None)
+        stdout_stream = getattr(proc, "stdout", None)
+        if stderr_stream is None or not hasattr(stderr_stream, "read"):
+            _, stderr = await proc.communicate()
+            return stderr or b""
+
+        stderr_tail: list[bytes] = []
+
+        async def _drain_stdout() -> None:
+            if stdout_stream is None or not hasattr(stdout_stream, "read"):
+                return
+            while True:
+                chunk = await stdout_stream.read(1024)
+                if not chunk:
+                    break
+
+        async def _drain_stderr() -> None:
+            total = 0
+            while True:
+                chunk = await stderr_stream.read(512)
+                if not chunk:
+                    break
+                stderr_tail.append(chunk)
+                total += len(chunk)
+                while total > 8192 and len(stderr_tail) > 1:
+                    total -= len(stderr_tail.pop(0))
+
+        await asyncio.gather(_drain_stdout(), _drain_stderr())
+        await proc.wait()
+        return b"".join(stderr_tail)
+
     async def _download_replay(self, space_id: str, url: str) -> tuple[Path | None, str]:
+        if space_id in self._cancelled_ids:
+            return None, "사용자 취소"
         self.work_spaces_dir.mkdir(parents=True, exist_ok=True)
         output_stem = f"space_{space_id}_replay"
         cmd = self._build_replay_cmd(url, output_stem)
         try:
-            proc = await asyncio.to_thread(self._run_cmd, cmd, timeout=3600)
+            proc = await self._spawn_process(cmd)
         except Exception as exc:
             text = str(exc)
             if is_x_rate_limit_error(text):
@@ -1458,13 +1554,46 @@ class XSpaceManager:
                 raise XSpaceBackoffError(f"X 인증/쿠키 오류: {text[:160]}") from exc
             return None, f"리플레이 다운로드 실행 실패: {exc}"
 
-        if proc.returncode != 0:
-            err_text = _error_snippet(proc, limit=300)
+        self.active_replay_processes[space_id] = proc
+        try:
+            if space_id in self._cancelled_ids:
+                self._signal_process(proc)
+            stderr = await asyncio.wait_for(self._drain_subprocess_stderr(proc), timeout=3600)
+        except TimeoutError:
+            self._kill_process(proc)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[XSpace] 리플레이 타임아웃 대기 실패 (%s): %s", space_id, exc)
+            return None, "리플레이 다운로드 타임아웃 (3600s)"
+        except asyncio.CancelledError:
+            self._signal_process(proc)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except Exception:  # noqa: BLE001
+                self._kill_process(proc)
+            raise
+        except Exception as exc:
+            text = str(exc)
+            if is_x_rate_limit_error(text):
+                raise XSpaceBackoffError(f"레이트 리미트 감지 (HTTP 429): {text[:160]}") from exc
+            if is_x_auth_error(text):
+                raise XSpaceBackoffError(f"X 인증/쿠키 오류: {text[:160]}") from exc
+            return None, f"리플레이 다운로드 실행 실패: {exc}"
+        finally:
+            if self.active_replay_processes.get(space_id) is proc:
+                self.active_replay_processes.pop(space_id, None)
+
+        if space_id in self._cancelled_ids:
+            return None, "사용자 취소"
+
+        err_text = (stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+        if getattr(proc, "returncode", 0) != 0:
             if is_x_rate_limit_error(err_text):
                 raise XSpaceBackoffError(f"레이트 리미트 감지 (HTTP 429): {err_text[:160]}")
             if is_x_auth_error(err_text):
                 raise XSpaceBackoffError(f"X 인증/쿠키 오류: {err_text[:160]}")
-            return None, err_text
+            return None, err_text or f"종료 코드 {proc.returncode}"
 
         completed = [
             p
@@ -1533,6 +1662,9 @@ class XSpaceManager:
             )
             return
 
+        if space_id in self._cancelled_ids:
+            return
+
         if meta.get("title"):
             title = str(meta["title"])
 
@@ -1541,6 +1673,8 @@ class XSpaceManager:
             try:
                 replay_file, dl_err = await self._download_replay(space_id, url)
             except XSpaceBackoffError as exc:
+                if space_id in self._cancelled_ids:
+                    return
                 await self._enter_backoff(current, str(exc))
                 if one_shot:
                     err_text = str(exc)[:300]
@@ -1559,14 +1693,21 @@ class XSpaceManager:
                 )
                 return
 
+            if space_id in self._cancelled_ids:
+                return
+
             if replay_file is not None:
                 valid, duration, reason = await asyncio.to_thread(
                     verify_audio_file,
                     replay_file,
                     exec_fn=self._run_cmd,
                 )
+                if space_id in self._cancelled_ids:
+                    return
                 if valid:
                     if not await self._check_ready():
+                        if space_id in self._cancelled_ids:
+                            return
                         next_check = _utc_timestamp_from_epoch(
                             current + self.config.x_space_replay_check_minutes * 60
                         )
@@ -1631,6 +1772,9 @@ class XSpaceManager:
         else:
             error_msg = f"리플레이 미생성 (상태: {status})"
 
+        if space_id in self._cancelled_ids:
+            return
+
         if attempt < max_attempts:
             next_check = _utc_timestamp_from_epoch(
                 current + self.config.x_space_replay_check_minutes * 60
@@ -1654,6 +1798,8 @@ class XSpaceManager:
 
         if live_path is not None and live_path.is_file() and live_path.stat().st_size > 0:
             if not await self._check_ready():
+                if space_id in self._cancelled_ids:
+                    return
                 next_check = _utc_timestamp_from_epoch(
                     current + self.config.x_space_replay_check_minutes * 60
                 )
@@ -1716,6 +1862,10 @@ class XSpaceManager:
             if rec.process is not None:
                 self._signal_process(rec.process)
 
+        replay_procs = list(self.active_replay_processes.values())
+        for proc in replay_procs:
+            self._signal_process(proc)
+
         rec_tasks = [rec.task for rec in recordings if rec.task is not None]
         replay_tasks = list(self.active_replay_tasks.values())
         tasks = [*rec_tasks, *replay_tasks]
@@ -1724,10 +1874,10 @@ class XSpaceManager:
         _, pending = await asyncio.wait(tasks, timeout=timeout)
         for rec in recordings:
             if rec.process is not None and getattr(rec.process, "returncode", None) is None:
-                try:
-                    rec.process.kill()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("[XSpace] 프로세스 종료 실패 (%s): %s", rec.space_id, exc)
+                self._kill_process(rec.process)
+        for proc in replay_procs:
+            if getattr(proc, "returncode", None) is None:
+                self._kill_process(proc)
         if pending:
             for task in pending:
                 task.cancel()
